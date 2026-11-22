@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
 from datetime import timezone
+import json
 from pathlib import Path
+import re
 from typing import TypeAlias
 
 import numpy as np
@@ -183,10 +185,11 @@ def build_valid_intervals(
     return valid_intervals
 
 
-class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
     def __init__(
         self,
         ecog_series: ElectricalSeries,
+        electrode_positions: NDArray[np.float32],
         pose_series: Mapping[str, SpatialSeries],
         channel_indices: ChannelIndices,
         keypoint_names: Sequence[str],
@@ -197,6 +200,7 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         pose_mask: BoolMask | None = None,
     ) -> None:
         self.ecog_series = ecog_series
+        self.electrode_positions = np.asarray(electrode_positions, dtype=np.float32)
         self.pose_series = pose_series
         self.ecog_mask = ecog_mask
         self.pose_mask = pose_mask
@@ -215,7 +219,9 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def __len__(self) -> int:
         return len(self.valid_intervals)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(
+        self, index: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         interval_index = int(self.valid_intervals[index])
         start_second = interval_index * self.time_horizon_seconds
         sample = get_aligned_sample(
@@ -234,14 +240,98 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 f"Interval {interval_index} unexpectedly failed " "the validity checks."
             )
         X, Y = sample
+
         return (
             torch.from_numpy(X),
+            torch.from_numpy(self.electrode_positions.copy()),
             torch.from_numpy(Y),
         )
 
 
+def generate_metadata(data_path: Path):
+    coordinate_columns = ["x", "y", "z"]
+    nwb_files = sorted(data_path.rglob("*.nwb"))
+    if not nwb_files:
+        raise FileNotFoundError(f"No NWB files found in {data_path.resolve()}")
+
+    all_positions = []
+    participants = set()
+    sessions = set()
+    total_good = 0
+    total_valid = 0
+
+    for file_path in nwb_files:
+        participant_match = re.search(r"(sub-[A-Za-z0-9]+)", file_path.name)
+        session_match = re.search(r"(ses-[A-Za-z0-9]+)", file_path.name)
+
+        if participant_match:
+            participants.add(participant_match.group(1))
+        if participant_match and session_match:
+            sessions.add((participant_match.group(1), session_match.group(1)))
+
+        with NWBHDF5IO(file_path, mode="r") as io:
+            nwbfile = io.read()
+            electrodes = nwbfile.electrodes.to_dataframe()
+
+            if "good" not in electrodes.columns:
+                print(f"Skipping {file_path.name}: missing 'good' column")
+                continue
+
+            good_mask = electrodes["good"].fillna(False).astype(bool)
+            good_electrodes = electrodes.loc[good_mask]
+
+            if not all(col in good_electrodes.columns for col in coordinate_columns):
+                print(f"Skipping {file_path.name}: missing coordinate columns")
+                continue
+
+            positions = good_electrodes[coordinate_columns].to_numpy(dtype=np.float64)
+            total_good += len(positions)
+            valid_mask = np.isfinite(positions).all(axis=1)
+            positions = positions[valid_mask]
+            total_valid += len(positions)
+            all_positions.append(positions)
+
+    if not all_positions or total_valid == 0:
+        raise ValueError("No valid good-electrode coordinates found")
+
+    positions = np.concatenate(all_positions, axis=0)
+    statistics = {
+        "mean": positions.mean(axis=0),
+        "min": positions.min(axis=0),
+        "max": positions.max(axis=0),
+        "std": positions.std(axis=0),
+    }
+    metadata = {
+        "sessions": len(sessions),
+        "participants": len(participants),
+        "electrode_position": {
+            name: {
+                axis: round(float(values[i]), 3)
+                for i, axis in enumerate(coordinate_columns)
+            }
+            for name, values in statistics.items()
+        },
+    }
+    output_path = data_path / "metadata.json"
+    output_path.write_text(json.dumps(metadata, indent=4) + "\n")
+
+    print("\nDataset summary")
+    print(f"Files found: {len(nwb_files)}")
+    print(f"Participants: {len(participants)}")
+    print(f"Sessions: {len(sessions)}")
+    print(f"Good electrode records: {total_good}")
+    print(f"Valid coordinate records: {total_valid}")
+    print(f"Excluded invalid coordinates: {total_good - total_valid}")
+    print(f"\nMetadata saved to: {output_path.resolve()}")
+
+    return metadata
+
+
 def load_dataset(data_path: str | Path):
     nwb_path = Path(data_path)
+    data_dir = nwb_path.parent
+    generate_metadata(data_dir)
+
     io = NWBHDF5IO(nwb_path, mode="r")
     nwbfile = io.read()
     if nwbfile is None:
@@ -268,6 +358,9 @@ def load_dataset(data_path: str | Path):
     good_electrode_rows = np.flatnonzero(
         electrodes_df["good"].fillna(False).to_numpy(dtype=bool)
     )
+    electrode_positions = electrodes_df.iloc[good_electrode_rows][
+        ["x", "y", "z"]
+    ].to_numpy(dtype=np.float32)
     channel_electrode_rows = np.asarray(
         ecog_series.electrodes.data[:],
         dtype=np.int64,
@@ -285,6 +378,7 @@ def load_dataset(data_path: str | Path):
     )
     dataset = AJILE12Dataset(
         ecog_series=ecog_series,
+        electrode_positions=electrode_positions,
         pose_series=pose_series,
         ecog_mask=None,
         pose_mask=None,
