@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timezone
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 from typing import TypeAlias
 
 import numpy as np
+import pandas as pd
 import torch
 from numpy.typing import NDArray
 from pynwb import NWBHDF5IO, NWBFile
@@ -17,10 +19,54 @@ BoolMask: TypeAlias = NDArray[np.bool_]
 ChannelIndices: TypeAlias = NDArray[np.int64] | Sequence[int]
 Sample: TypeAlias = tuple[NDArray[np.float32], NDArray[np.float32]]
 
+POSITION_COLUMNS: tuple[str, str, str] = ("x", "y", "z")
+
+
+@dataclass(frozen=True)
+class StreamAlignment:
+    """Where each stream starts on the recording's own clock, in seconds.
+
+    ``starting_time`` is the NWB offset of sample 0 within the file's own
+    timeline. Both streams carry their own value, so aligning them needs only
+    the difference between the two -- never a wall-clock time of day.
+    """
+
+    ecog_rate: float
+    pose_rate: float
+    ecog_starting_time: float
+    pose_starting_time: float
+    ecog_samples: int
+    pose_frames: int
+
+    @property
+    def ecog_span_seconds(self) -> float:
+        return self.ecog_samples / self.ecog_rate
+
+    @property
+    def pose_span_seconds(self) -> float:
+        return self.pose_frames / self.pose_rate
+
+    def ecog_index(self, start_second: float) -> int:
+        """First ECoG sample at ``start_second`` seconds into the series."""
+        return int(round(start_second * self.ecog_rate))
+
+    def pose_index(self, start_second: float) -> int:
+        """First pose frame at ``start_second`` seconds into the ECoG series."""
+        return int(round(self.pose_index_exact(start_second)))
+
+    def pose_index_exact(self, start_second: float) -> float:
+        return (
+            self.ecog_starting_time + start_second - self.pose_starting_time
+        ) * self.pose_rate
+
 
 def get_session_clock_offset(nwbfile: NWBFile) -> float:
-    """
-    Return D: UTC seconds-of-day of NWB session_start_time.
+    """UTC seconds-of-day of ``session_start_time``.
+
+    Time of day only. It is a de-identification artefact -- the released files
+    were stripped of real dates and left inconsistent times behind, and three of
+    the 55 sessions start mid-morning UTC rather than at midnight. It must never
+    be used to index the pose stream; use :func:`align_streams` instead.
     """
 
     session_start = nwbfile.session_start_time
@@ -36,19 +82,101 @@ def get_session_clock_offset(nwbfile: NWBFile) -> float:
     )
 
 
+def align_streams(
+    ecog_series: ElectricalSeries,
+    pose_series: Mapping[str, SpatialSeries],
+    keypoint_names: Sequence[str],
+    source: str = "<nwb file>",
+) -> StreamAlignment:
+    """Check that the neural and pose streams share one clock, and describe it.
+
+    Raises ``ValueError`` naming ``source`` when the streams disagree about how
+    many keypoints exist, when the keypoints disagree with each other, when the
+    two streams cover different durations, or when their start times are not a
+    whole number of pose frames apart.
+    """
+
+    missing = [name for name in keypoint_names if name not in pose_series]
+    if missing:
+        raise ValueError(f"{source}: pose series missing keypoints {missing}.")
+
+    ecog_rate = float(ecog_series.rate)
+    ecog_samples = int(ecog_series.data.shape[0])
+    if ecog_series.starting_time is None:
+        raise ValueError(
+            f"{source}: ECoG series has no starting_time (it uses timestamps)."
+        )
+    ecog_starting_time = float(ecog_series.starting_time)
+    if ecog_rate <= 0:
+        raise ValueError(f"{source}: non-positive ECoG rate {ecog_rate}.")
+
+    starts, rates, frames = set(), set(), set()
+    for name in keypoint_names:
+        series = pose_series[name]
+        if series.starting_time is None:
+            raise ValueError(
+                f"{source}: pose keypoint {name} has no starting_time (it uses timestamps)."
+            )
+        rates.add(round(float(series.rate), 9))
+        starts.add(round(float(series.starting_time), 9))
+        frames.add(int(series.data.shape[0]))
+    if len(starts) != 1:
+        raise ValueError(f"{source}: keypoints disagree on starting_time {sorted(starts)}.")
+    if len(rates) != 1:
+        raise ValueError(f"{source}: keypoints disagree on rate {sorted(rates)}.")
+    if len(frames) != 1:
+        raise ValueError(f"{source}: keypoints disagree on frame count {sorted(frames)}.")
+
+    pose_rate = rates.pop()
+    pose_starting_time = starts.pop()
+    pose_frames = frames.pop()
+    if pose_rate <= 0:
+        raise ValueError(f"{source}: non-positive pose rate {pose_rate}.")
+
+    alignment = StreamAlignment(
+        ecog_rate=ecog_rate,
+        pose_rate=pose_rate,
+        ecog_starting_time=ecog_starting_time,
+        pose_starting_time=pose_starting_time,
+        ecog_samples=ecog_samples,
+        pose_frames=pose_frames,
+    )
+
+    frame = 1.0 / pose_rate
+    if abs(alignment.ecog_span_seconds - alignment.pose_span_seconds) > frame:
+        raise ValueError(
+            f"{source}: streams cover different durations, ECoG "
+            f"{alignment.ecog_span_seconds:.3f}s vs pose "
+            f"{alignment.pose_span_seconds:.3f}s."
+        )
+    lag_frames = (ecog_starting_time - pose_starting_time) * pose_rate
+    if abs(lag_frames - round(lag_frames)) > 1e-6:
+        raise ValueError(
+            f"{source}: streams start {lag_frames:.6f} pose frames apart, which "
+            "does not land on a frame boundary."
+        )
+    if alignment.pose_index(alignment.ecog_span_seconds - frame) + 1 > pose_frames:
+        raise ValueError(
+            f"{source}: pose stream ends before the ECoG stream does "
+            f"({pose_frames} frames available)."
+        )
+
+    return alignment
+
+
 def get_aligned_sample(
     start_second: float,
     ecog_series: ElectricalSeries,
     pose_series: Mapping[str, SpatialSeries],
     channel_indices: ChannelIndices,
     keypoint_names: Sequence[str],
-    session_offset: float,
+    alignment: StreamAlignment,
     time_horizon_seconds: float = 1.0,
     ecog_mask: BoolMask | None = None,
     pose_mask: BoolMask | None = None,
 ) -> Sample | None:
-    ecog_rate = int(ecog_series.rate)
-    pose_rate = int(pose_series[keypoint_names[0]].rate)
+    ecog_rate = int(round(alignment.ecog_rate))
+    pose_rate = int(round(alignment.pose_rate))
     ecog_window_size = int(round(time_horizon_seconds * ecog_rate))
     pose_transition_count = int(round(time_horizon_seconds * pose_rate))
     if not np.isclose(
@@ -61,17 +189,17 @@ def get_aligned_sample(
         time_horizon_seconds * pose_rate,
     ):
         raise ValueError("Time horizon does not produce an integer pose-frame count.")
-    ecog_start = int(round(start_second * ecog_rate))
+    ecog_start = alignment.ecog_index(start_second)
     ecog_end = ecog_start + ecog_window_size
     if ecog_start < 0 or ecog_end > ecog_series.data.shape[0]:
         raise IndexError("ECoG interval is outside recording bounds.")
-    pose_start_float = (session_offset + start_second) * pose_rate
+    pose_start_float = alignment.pose_index_exact(start_second)
     pose_start = int(round(pose_start_float))
     if not np.isclose(pose_start_float, pose_start, atol=1e-6):
         raise ValueError("Pose interval does not start on a frame boundary.")
     pose_end = pose_start + pose_transition_count + 1
     pose_frame_count = pose_series[keypoint_names[0]].data.shape[0]
-    if pose_end > pose_frame_count:
+    if pose_start < 0 or pose_end > pose_frame_count:
         raise IndexError("Pose interval is outside recording bounds.")
     if ecog_mask is not None:
         ecog_validity = np.asarray(
@@ -104,10 +232,8 @@ def get_aligned_sample(
 def build_valid_intervals(
     ecog_series: ElectricalSeries,
     channel_indices: ChannelIndices,
-    session_offset: float,
+    alignment: StreamAlignment,
     time_horizon_seconds: float = 1.0,
-    ecog_rate: int = 500,
-    pose_rate: int = 30,
     block_size_seconds: int = 60,
     ecog_mask: BoolMask | None = None,
     pose_mask: BoolMask | None = None,
@@ -123,19 +249,21 @@ def build_valid_intervals(
         np.ndarray: Starting times in seconds of valid intervals.
     """
 
+    ecog_rate = int(round(alignment.ecog_rate))
+    pose_rate = int(round(alignment.pose_rate))
     n_ecog_samples = ecog_series.data.shape[0]
     n_ecog_intervals = int(n_ecog_samples // (time_horizon_seconds * ecog_rate))
-    n_pose_intervals = n_ecog_intervals
-    if pose_mask is not None:
-        n_pose_frames = pose_mask.shape[0]
-        n_pose_intervals = int(
-            (n_pose_frames - 1) // (time_horizon_seconds * pose_rate)
-        )
+    n_pose_intervals = int(
+        (alignment.pose_frames - 1) // (time_horizon_seconds * pose_rate)
+    )
     n_intervals = min(n_ecog_intervals, n_pose_intervals)
     interval_indices = np.arange(n_intervals, dtype=np.int64)
     interval_start_times = interval_indices * time_horizon_seconds
     ecog_starts = np.rint(interval_start_times * ecog_rate).astype(np.int64)
-    pose_start_float = (session_offset + interval_start_times) * pose_rate
+    pose_start_float = np.array(
+        [alignment.pose_index_exact(float(t)) for t in interval_start_times],
+        dtype=np.float64,
+    )
     pose_starts = np.rint(pose_start_float).astype(np.int64)
     if not np.allclose(pose_start_float, pose_starts, atol=1e-6):
         raise ValueError(
@@ -193,14 +321,16 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
         pose_series: Mapping[str, SpatialSeries],
         channel_indices: ChannelIndices,
         keypoint_names: Sequence[str],
-        session_offset: float,
+        alignment: StreamAlignment,
         valid_intervals: NDArray[np.int64] | Sequence[int],
         time_horizon_seconds: float = 1.0,
         ecog_mask: BoolMask | None = None,
         pose_mask: BoolMask | None = None,
     ) -> None:
         self.ecog_series = ecog_series
-        self.electrode_positions = np.asarray(electrode_positions, dtype=np.float32)
+        self.electrode_positions = torch.from_numpy(
+            np.array(electrode_positions, dtype=np.float32)
+        )
         self.pose_series = pose_series
         self.ecog_mask = ecog_mask
         self.pose_mask = pose_mask
@@ -209,7 +339,7 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
             dtype=np.int64,
         )
         self.keypoint_names = keypoint_names
-        self.session_offset = session_offset
+        self.alignment = alignment
         self.valid_intervals = np.asarray(
             valid_intervals,
             dtype=np.int64,
@@ -232,7 +362,7 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
             pose_mask=self.pose_mask,
             channel_indices=self.channel_indices,
             keypoint_names=self.keypoint_names,
-            session_offset=self.session_offset,
+            alignment=self.alignment,
             time_horizon_seconds=self.time_horizon_seconds,
         )
         if sample is None:
@@ -243,7 +373,7 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
 
         return (
             torch.from_numpy(X),
-            torch.from_numpy(self.electrode_positions.copy()),
+            self.electrode_positions,
             torch.from_numpy(Y),
         )
 
@@ -327,6 +457,51 @@ def generate_metadata(data_path: Path):
     return metadata
 
 
+def select_channel_positions(
+    electrodes_df: pd.DataFrame,
+    channel_electrode_rows: NDArray[np.int64],
+    good_channel_indices: NDArray[np.int64],
+    channel_count: int,
+) -> NDArray[np.float32]:
+    if channel_electrode_rows.shape[0] != channel_count:
+        raise ValueError(
+            "Electrode mapping length does not match the electrical series: "
+            f"{channel_electrode_rows.shape[0]} mapped rows for "
+            f"{channel_count} recording columns."
+        )
+    if good_channel_indices.size == 0:
+        raise ValueError("No good channels selected.")
+    if good_channel_indices.min() < 0 or good_channel_indices.max() >= channel_count:
+        raise IndexError(
+            "Selected channel indices fall outside the recording: "
+            f"[{good_channel_indices.min()}, {good_channel_indices.max()}] "
+            f"for {channel_count} columns."
+        )
+
+    row_indices = channel_electrode_rows[good_channel_indices]
+    positions = (
+        electrodes_df.iloc[row_indices][list(POSITION_COLUMNS)]
+        .to_numpy(dtype=np.float32)
+    )
+
+    if positions.shape[0] != good_channel_indices.shape[0]:
+        raise ValueError(
+            "Position row count does not match the selected channel count: "
+            f"{positions.shape[0]} positions for "
+            f"{good_channel_indices.shape[0]} channels."
+        )
+    finite_rows = np.isfinite(positions).all(axis=1)
+    if not finite_rows.all():
+        missing = np.flatnonzero(~finite_rows)
+        raise ValueError(
+            f"{missing.size} selected channels have non-finite coordinates. "
+            f"Recording columns {good_channel_indices[missing].tolist()} map to "
+            f"electrode rows {row_indices[missing].tolist()}."
+        )
+
+    return positions
+
+
 def load_dataset(data_path: str | Path):
     nwb_path = Path(data_path)
     data_dir = nwb_path.parent
@@ -358,9 +533,6 @@ def load_dataset(data_path: str | Path):
     good_electrode_rows = np.flatnonzero(
         electrodes_df["good"].fillna(False).to_numpy(dtype=bool)
     )
-    electrode_positions = electrodes_df.iloc[good_electrode_rows][
-        ["x", "y", "z"]
-    ].to_numpy(dtype=np.float32)
     channel_electrode_rows = np.asarray(
         ecog_series.electrodes.data[:],
         dtype=np.int64,
@@ -368,13 +540,24 @@ def load_dataset(data_path: str | Path):
     good_channel_indices = np.flatnonzero(
         np.isin(channel_electrode_rows, good_electrode_rows)
     )
-    session_offset = get_session_clock_offset(nwbfile)
+    electrode_positions = select_channel_positions(
+        electrodes_df=electrodes_df,
+        channel_electrode_rows=channel_electrode_rows,
+        good_channel_indices=good_channel_indices,
+        channel_count=int(ecog_series.data.shape[1]),
+    )
+    alignment = align_streams(
+        ecog_series=ecog_series,
+        pose_series=pose_series,
+        keypoint_names=keypoint_names,
+        source=nwb_path.name,
+    )
     valid_intervals = build_valid_intervals(
         ecog_series=ecog_series,
         ecog_mask=None,
         pose_mask=None,
         channel_indices=good_channel_indices,
-        session_offset=session_offset,
+        alignment=alignment,
     )
     dataset = AJILE12Dataset(
         ecog_series=ecog_series,
@@ -384,7 +567,7 @@ def load_dataset(data_path: str | Path):
         pose_mask=None,
         channel_indices=good_channel_indices,
         keypoint_names=keypoint_names,
-        session_offset=session_offset,
+        alignment=alignment,
         valid_intervals=valid_intervals,
     )
 
