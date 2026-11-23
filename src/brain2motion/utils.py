@@ -8,15 +8,20 @@ class ElectrodePositionEncoder(nn.Module):
         self,
         embedding_dim: int,
         num_frequencies: int,
+        scale: float = 110.0,
     ):
         super().__init__()
+        if scale <= 0:
+            raise ValueError("scale must be positive")
         self.embedding_dim = embedding_dim
+        self.scale = scale
         frequencies = 2.0 ** torch.arange(num_frequencies)
         self.register_buffer("frequencies", frequencies)
         fourier_dim = 3 * num_frequencies * 2
         self.projection = nn.Linear(fourier_dim, embedding_dim)
 
     def forward(self, positions: torch.Tensor) -> torch.Tensor:
+        positions = positions / self.scale
         phase = (
             math.pi * positions.unsqueeze(-1) * self.frequencies
         )  # pyright: ignore[reportOperatorIssue]
@@ -39,6 +44,7 @@ class SpatialEncoder(nn.Module):
         num_virtual_channels: int,
         embedding_dim: int,
         num_frequencies: int,
+        position_scale: float,
     ):
         super().__init__()
         self.num_virtual_channels = num_virtual_channels
@@ -46,6 +52,7 @@ class SpatialEncoder(nn.Module):
         self.position_encoder = ElectrodePositionEncoder(
             embedding_dim=embedding_dim,
             num_frequencies=num_frequencies,
+            scale=position_scale,
         )
         self.virtual_channels = nn.Parameter(
             torch.randn(num_virtual_channels, embedding_dim) * (embedding_dim**-0.5)
@@ -68,9 +75,9 @@ class SpatialEncoder(nn.Module):
             spatial_weights: [B, V, C] (optional)
         """
 
-        if signals.ndim != 3:
+        if len(signals.shape) != 3:
             raise ValueError("signals must have shape [B, T, C]")
-        if positions.ndim != 3 or positions.shape[-1] != 3:
+        if len(positions.shape) != 3 or positions.shape[-1] != 3:
             raise ValueError("positions must have shape [B, C, 3]")
         batch_size, _, num_electrodes = signals.shape
         if positions.shape[:2] != (batch_size, num_electrodes):

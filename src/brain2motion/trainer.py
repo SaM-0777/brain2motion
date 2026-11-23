@@ -26,26 +26,29 @@ class Trainer:
             num_workers=self.num_dataset_workers,
         )
 
+        self.model.to(device=self.device)
+
         for epoch in range(self.epochs):
             self.model.train()
             epoch_loss = 0.0
 
-            for x, electrode_positions, target in dataloader:
-                print(x.shape)
-                print(electrode_positions.shape)
-                print(target.shape)
-                
-                print(electrode_positions)
+            for signals, electrode_positions, target in dataloader:
+                signals = signals.to(self.device, dtype=torch.float32)
+                electrode_positions = electrode_positions.to(
+                    self.device, dtype=torch.float32
+                )
+                target = target.to(self.device, dtype=torch.float32)
+                #print(signals.shape)
+                #print(electrode_positions.shape)
+                #print(target.shape)
+                self.optimizer.zero_grad(set_to_none=True)
+                prediction = self.model(signals=signals, positions=electrode_positions, delta_pos=target)
+                print(prediction.shape)
+                #loss = self.criterion(prediction, target)
+                #loss.backward()
+                #self.optimizer.step()
+                #epoch_loss += loss.item()
                 return
-                # x = x.to(self.device, dtype=torch.float32)
-                # target = target.to(self.device, dtype=torch.float32)
-                #    self.optimizer.zero_grad(set_to_none=True)
-                # prediction = self.model(x)
-                # print(prediction.shape)
-            #    loss = self.criterion(prediction, target)
-            #    loss.backward()
-            #    self.optimizer.step()
-            #    epoch_loss += loss.item()
 
             # epoch_loss /= len(dataloader)
             # print(f"Epoch [{epoch + 1}/{self.epochs}] " f"Loss: {epoch_loss:.6f}")

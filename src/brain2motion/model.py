@@ -12,17 +12,24 @@ class Model(nn.Module):
         super().__init__()
 
         self.spatial_encoder = SpatialEncoder(
-            embedding_dim=args.spatial_encoder_embedding_dim,
-            num_frequencies=args.spatial_encoder_num_frequencies,
-            num_virtual_channels=args.spatial_encoder_num_virtual_channels,
+            embedding_dim=args.embedding_dim,
+            num_frequencies=args.num_frequencies,
+            num_virtual_channels=args.num_virtual_channels,
+            position_scale=args.electrode_pos_scale,
         )
-        self.temporal_conv = TemporalConvLayer(
-            in_channles=args.temporal_conv_layer_in_channel,
-            out_channels=args.temporal_conv_layer_out_channel,
-            kernel_size=args.temporal_conv_layer_kernel_size,
-        )
+        # self.temporal_conv = TemporalConvLayer(
+        #    in_channles=args.temporal_conv_layer_in_channel,
+        #    out_channels=args.temporal_conv_layer_out_channel,
+        #    kernel_size=args.temporal_conv_layer_kernel_size,
+        # )
 
-    def forward(self, x: torch.Tensor, pos: torch.Tensor | None = None):
-        out = self.spatial_encoder(signals=x, positions=pos)
-        out = self.temporal_conv(x=out)
+    def forward(
+        self,
+        signals: torch.Tensor,
+        positions: torch.Tensor,
+        delta_pos: torch.Tensor | None = None,
+    ):
+        out, _ = self.spatial_encoder(signals=signals, positions=positions)
+        out = out.transpose(1, 2)  # [B, T, V] -> [B, V, T]
+        # out = self.temporal_conv(x=out)
         return out

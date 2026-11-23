@@ -504,9 +504,6 @@ def select_channel_positions(
 
 def load_dataset(data_path: str | Path):
     nwb_path = Path(data_path)
-    data_dir = nwb_path.parent
-    generate_metadata(data_dir)
-
     io = NWBHDF5IO(nwb_path, mode="r")
     nwbfile = io.read()
     if nwbfile is None:

@@ -19,10 +19,10 @@ def main(args: Args):
     trainer = Trainer(args=args, model=model)
     trainer.train(train_dataset=train_dataset)
 
-    print("Dataset size:", len(train_dataset))
-    X_t, Pos_t, Y_t = train_dataset[0]
-    print("Input:", X_t.shape, X_t.dtype)
-    print("Target:", Y_t.shape, Y_t.dtype)
+    #print("Dataset size:", len(train_dataset))
+    #X_t, Pos_t, Y_t = train_dataset[0]
+    #print("Input:", X_t.shape, X_t.dtype)
+    #print("Target:", Y_t.shape, Y_t.dtype)
 
     train_data_io.close()
 
