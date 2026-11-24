@@ -121,11 +121,15 @@ def align_streams(
         starts.add(round(float(series.starting_time), 9))
         frames.add(int(series.data.shape[0]))
     if len(starts) != 1:
-        raise ValueError(f"{source}: keypoints disagree on starting_time {sorted(starts)}.")
+        raise ValueError(
+            f"{source}: keypoints disagree on starting_time {sorted(starts)}."
+        )
     if len(rates) != 1:
         raise ValueError(f"{source}: keypoints disagree on rate {sorted(rates)}.")
     if len(frames) != 1:
-        raise ValueError(f"{source}: keypoints disagree on frame count {sorted(frames)}.")
+        raise ValueError(
+            f"{source}: keypoints disagree on frame count {sorted(frames)}."
+        )
 
     pose_rate = rates.pop()
     pose_starting_time = starts.pop()
@@ -320,6 +324,8 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
         electrode_positions: NDArray[np.float32],
         pose_series: Mapping[str, SpatialSeries],
         channel_indices: ChannelIndices,
+        channel_mean: NDArray[np.float32],
+        channel_std: NDArray[np.float32],
         keypoint_names: Sequence[str],
         alignment: StreamAlignment,
         valid_intervals: NDArray[np.int64] | Sequence[int],
@@ -337,6 +343,10 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
         self.channel_indices = np.asarray(
             channel_indices,
             dtype=np.int64,
+        )
+        self.channel_mean = torch.from_numpy(np.array(channel_mean, dtype=np.float32))
+        self.channel_std = torch.from_numpy(
+            np.maximum(np.array(channel_std, dtype=np.float32), 1.0)
         )
         self.keypoint_names = keypoint_names
         self.alignment = alignment
@@ -370,6 +380,8 @@ class AJILE12Dataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
                 f"Interval {interval_index} unexpectedly failed " "the validity checks."
             )
         X, Y = sample
+        X = (X - self.channel_mean.numpy()) / self.channel_std.numpy()
+        X = X.astype(np.float32, copy=False)
 
         return (
             torch.from_numpy(X),
@@ -479,9 +491,8 @@ def select_channel_positions(
         )
 
     row_indices = channel_electrode_rows[good_channel_indices]
-    positions = (
-        electrodes_df.iloc[row_indices][list(POSITION_COLUMNS)]
-        .to_numpy(dtype=np.float32)
+    positions = electrodes_df.iloc[row_indices][list(POSITION_COLUMNS)].to_numpy(
+        dtype=np.float32
     )
 
     if positions.shape[0] != good_channel_indices.shape[0]:
@@ -500,6 +511,39 @@ def select_channel_positions(
         )
 
     return positions
+
+
+def load_channel_stats(
+    metadata_path: Path,
+    session_key: str,
+    channel_indices: NDArray[np.int64],
+    decimals: int = 4,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    payload = json.loads(Path(metadata_path).read_text())
+    sessions = payload["sessions"]
+    entry = sessions.get(session_key)
+    if entry is None:
+        matches = [k for k in sessions if k.split("/")[-1] == session_key]
+        if len(matches) != 1:
+            raise KeyError(
+                f"{session_key} not found in {metadata_path}; re-run scripts/build_metadata.py"
+            )
+        entry = sessions[matches[0]]
+
+    ecog = entry["ecog"]
+    stored_indices = np.asarray(ecog["channel_indices"], dtype=np.int64)
+    if not np.array_equal(stored_indices, np.asarray(channel_indices, dtype=np.int64)):
+        raise ValueError(
+            f"{session_key}: stored channel_indices do not match the recording. "
+            f"Stored {stored_indices.size}, live {len(channel_indices)}. "
+            "Re-run scripts/build_metadata.py."
+        )
+
+    mean = np.asarray(ecog["channel_mean"], dtype=np.float32)
+    std = np.asarray(ecog["channel_std"], dtype=np.float32)
+    if mean.size != std.size or mean.size != stored_indices.size:
+        raise ValueError(f"{session_key}: channel_mean / channel_std length mismatch")
+    return mean, std
 
 
 def load_dataset(data_path: str | Path):
@@ -543,6 +587,11 @@ def load_dataset(data_path: str | Path):
         good_channel_indices=good_channel_indices,
         channel_count=int(ecog_series.data.shape[1]),
     )
+    channel_mean, channel_std = load_channel_stats(
+        metadata_path=nwb_path.parent / "metadata.json",
+        channel_indices=good_channel_indices,
+        session_key=nwb_path.stem,
+    )
     alignment = align_streams(
         ecog_series=ecog_series,
         pose_series=pose_series,
@@ -563,6 +612,8 @@ def load_dataset(data_path: str | Path):
         ecog_mask=None,
         pose_mask=None,
         channel_indices=good_channel_indices,
+        channel_mean=channel_mean,
+        channel_std=channel_std,
         keypoint_names=keypoint_names,
         alignment=alignment,
         valid_intervals=valid_intervals,

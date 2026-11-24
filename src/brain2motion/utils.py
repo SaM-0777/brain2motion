@@ -109,29 +109,46 @@ class SpatialEncoder(nn.Module):
         return virtual_signals, None
 
 
-class TemporalConvLayer(nn.Module):
+class TemporalConvPatchEmbedding(nn.Module):
     def __init__(
         self,
         in_channles: int,
         out_channels: int,
         kernel_size: int,
-        stride: int = 1,
+        stride: int,
         dilation: int = 1,
+        bias: bool = True,
         padding: int | None = None,
         dropout: float | None = None,
     ):
         super().__init__()
-        self.padding = padding if padding is not None else (kernel_size - 1) * dilation
+        if min(kernel_size, stride, dilation) < 1:
+            raise ValueError("kernel_size, stride and dilation must be >1")
+        self.in_channels = in_channles
         self.conv1 = nn.Conv1d(
             in_channels=in_channles,
             out_channels=out_channels,
             kernel_size=kernel_size,
+            stride=stride,
             dilation=dilation,
-            padding=self.padding,
+            padding=padding if padding is not None else 0,
+            bias=bias,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.conv1(x)
-        out = out[:, :, : -self.padding].contiguous()
+    def forward(self, signals: torch.Tensor) -> torch.Tensor:
+        """
+        signals:        [B, T, V]
 
-        return out
+        Returns:
+            patch_tokens: [B, N, D]
+        """
+
+        if len(signals.shape) != 3:
+            raise ValueError("signals must be [B, T, V]")
+        if signals.shape[-1] != self.in_channels:
+            raise ValueError(
+                f"expected {self.in_channels} channels, got {signals.shape[-1]}"
+            )
+        out = signals.transpose(1, 2).contiguous()  # [B, V, T]
+        out = self.conv1(out)  # [B, D, N]
+        return out.transpose(1, 2).contiguous()  # [B, N, D]

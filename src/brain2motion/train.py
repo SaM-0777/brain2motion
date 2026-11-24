@@ -11,6 +11,7 @@ from brain2motion.trainer import Trainer
 
 
 def main(args: Args):
+    torch.manual_seed(args.seed)
     nwb_path = Path("data/sub-01_ses-3_sample.nwb")
     train_dataset, train_data_io = load_dataset(data_path=nwb_path)
 

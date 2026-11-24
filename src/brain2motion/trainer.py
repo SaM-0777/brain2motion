@@ -38,12 +38,13 @@ class Trainer:
                     self.device, dtype=torch.float32
                 )
                 target = target.to(self.device, dtype=torch.float32)
-                #print(signals.shape)
                 #print(electrode_positions.shape)
                 #print(target.shape)
                 self.optimizer.zero_grad(set_to_none=True)
                 prediction = self.model(signals=signals, positions=electrode_positions, delta_pos=target)
-                print(prediction.shape)
+                #print(prediction.shape)
+                #print(prediction.std().item())
+                
                 #loss = self.criterion(prediction, target)
                 #loss.backward()
                 #self.optimizer.step()

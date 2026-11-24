@@ -6,6 +6,7 @@ import torch
 
 @dataclass
 class Args:
+    seed: int = 1
     dataset_id: str = "SamLegion888/AJILE12-ECOG-POS"
 
     # PositionalEncoder
@@ -16,8 +17,9 @@ class Args:
     num_virtual_channels: int = 128
     # Model
     temporal_conv_layer_in_channel: int = 128
-    temporal_conv_layer_out_channel: int = 128
-    temporal_conv_layer_kernel_size: int = 1
+    temporal_conv_layer_out_channel: int = 256
+    temporal_conv_layer_kernel_size: int = 10
+    temporal_conv_layer_stride: int = 10
     # Training
     learning_rate: float = 1e-4
     batch_size: int = 4
