@@ -1,4 +1,5 @@
 import math
+from typing import Any
 import torch
 import torch.nn as nn
 
@@ -9,7 +10,7 @@ class ElectrodePositionEncoder(nn.Module):
         embedding_dim: int,
         num_frequencies: int,
         scale: float = 110.0,
-    ):
+    ) -> None:
         super().__init__()
         if scale <= 0:
             raise ValueError("scale must be positive")
@@ -45,7 +46,7 @@ class SpatialEncoder(nn.Module):
         embedding_dim: int,
         num_frequencies: int,
         position_scale: float,
-    ):
+    ) -> None:
         super().__init__()
         self.num_virtual_channels = num_virtual_channels
         self.embedding_dim = embedding_dim
@@ -64,7 +65,7 @@ class SpatialEncoder(nn.Module):
         positions: torch.Tensor,
         electrode_mask: torch.Tensor | None = None,
         return_weights: bool = False,
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         signals:        [B, T, C]
         positions:      [B, C, 3]
@@ -120,7 +121,7 @@ class TemporalConvPatchEmbedding(nn.Module):
         bias: bool = True,
         padding: int | None = None,
         dropout: float | None = None,
-    ):
+    ) -> None:
         super().__init__()
         if min(kernel_size, stride, dilation) < 1:
             raise ValueError("kernel_size, stride and dilation must be >1")
@@ -143,7 +144,7 @@ class TemporalConvPatchEmbedding(nn.Module):
             patch_tokens: [B, N, D]
         """
 
-        if len(signals.shape) != 3:
+        if signals.ndim != 3:
             raise ValueError("signals must be [B, T, V]")
         if signals.shape[-1] != self.in_channels:
             raise ValueError(
@@ -152,3 +153,11 @@ class TemporalConvPatchEmbedding(nn.Module):
         out = signals.transpose(1, 2).contiguous()  # [B, V, T]
         out = self.conv1(out)  # [B, D, N]
         return out.transpose(1, 2).contiguous()  # [B, N, D]
+
+
+class PoseEmbedding(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+
+    def forward(self, delta_pose: torch.Tensor):
+        pass

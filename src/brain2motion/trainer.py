@@ -3,7 +3,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from brain2motion.config import Args
-from brain2motion.data import AJILE12Dataset
+from brain2motion.data import EEGDataset
 
 
 class Trainer:
@@ -18,7 +18,7 @@ class Trainer:
         self.batch_size = args.batch_size
         self.num_dataset_workers = args.num_dataset_workers
 
-    def train(self, train_dataset: AJILE12Dataset):
+    def train(self, train_dataset: EEGDataset):
         dataloader = DataLoader(
             dataset=train_dataset,
             batch_size=self.batch_size,
@@ -32,23 +32,32 @@ class Trainer:
             self.model.train()
             epoch_loss = 0.0
 
-            for signals, electrode_positions, target in dataloader:
+            for signals, target, label in dataloader:
                 signals = signals.to(self.device, dtype=torch.float32)
-                electrode_positions = electrode_positions.to(
-                    self.device, dtype=torch.float32
-                )
+                #electrode_positions = electrode_positions.to(
+                #    self.device, dtype=torch.float32
+                #)
                 target = target.to(self.device, dtype=torch.float32)
-                #print(electrode_positions.shape)
-                #print(target.shape)
-                self.optimizer.zero_grad(set_to_none=True)
-                prediction = self.model(signals=signals, positions=electrode_positions, delta_pos=target)
-                #print(prediction.shape)
-                #print(prediction.std().item())
                 
-                #loss = self.criterion(prediction, target)
-                #loss.backward()
-                #self.optimizer.step()
-                #epoch_loss += loss.item()
+                print(signals.shape)
+                print(target.shape)
+                ## print(electrode_positions.shape)
+                #print(target.shape)
+                #print(target.detach().mean())
+                #print(target.detach().std())
+                #print(target.detach().min())
+                #print(target.detach().max())
+                #self.optimizer.zero_grad(set_to_none=True)
+                #prediction = self.model(
+                #    signals=signals, positions=electrode_positions, delta_pose=target
+                #)
+                # print(prediction.shape)
+                # print(prediction.std().item())
+
+                # loss = self.criterion(prediction, target)
+                # loss.backward()
+                # self.optimizer.step()
+                # epoch_loss += loss.item()
                 return
 
             # epoch_loss /= len(dataloader)

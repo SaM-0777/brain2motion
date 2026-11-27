@@ -20,6 +20,9 @@ class Args:
     temporal_conv_layer_out_channel: int = 256
     temporal_conv_layer_kernel_size: int = 10
     temporal_conv_layer_stride: int = 10
+    num_pose_markers: int = 9
+    pose_coordinate: tuple[str, str] = ("x", "y")
+    delta_pose_embedding_dim: int = 32
     # Training
     learning_rate: float = 1e-4
     batch_size: int = 4
