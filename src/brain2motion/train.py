@@ -1,33 +1,37 @@
 from pathlib import Path
-from typing import Literal
-import logging
 
 import torch
 import tyro
 
 from brain2motion.config import Args
-from brain2motion.data import EEGDataset
+from brain2motion.data import load_dataset
 from brain2motion.model import Model
 from brain2motion.trainer import Trainer
+
+DATA_ROOT = "data"
+
+TRAIN_SPLIT = 0.8
+VAL_SPLIT = 0.1
+TEST_SPLIT = 0.1
 
 
 def main(args: Args):
     torch.manual_seed(args.seed)
-    # nwb_path = Path("data/sub-01_ses-3_sample.nwb")
-    # train_dataset, train_data_io = load_dataset(data_path=nwb_path)
-    train_dataset = EEGDataset(root="data")
+
+    train_dataset, val_dataset, test_dataset = load_dataset(
+        root=DATA_ROOT,
+        train_split=TRAIN_SPLIT,
+        val_split=VAL_SPLIT,
+        test_split=TEST_SPLIT,
+        seed=args.seed,
+    )
+
+    assert train_dataset, f"Unable to create train dataset"
 
     model = Model(args)
-    
+
     trainer = Trainer(args=args, model=model)
     trainer.train(train_dataset=train_dataset)
-
-    # print("Dataset size:", len(train_dataset))
-    # X_t, Pos_t, Y_t = train_dataset[0]
-    # print("Input:", X_t.shape, X_t.dtype)
-    # print("Target:", Y_t.shape, Y_t.dtype)
-
-    #train_data_io.close()
 
 
 if __name__ == "__main__":

@@ -34,13 +34,16 @@ class Trainer:
 
             for signals, target, label in dataloader:
                 signals = signals.to(self.device, dtype=torch.float32)
-                #electrode_positions = electrode_positions.to(
-                #    self.device, dtype=torch.float32
-                #)
                 target = target.to(self.device, dtype=torch.float32)
-                
+
                 print(signals.shape)
+                
+                print(target.detach().mean())
+                print(target.detach().std())
+                print(target.detach().min())
+                print(target.detach().max())
                 print(target.shape)
+                return
                 ## print(electrode_positions.shape)
                 #print(target.shape)
                 #print(target.detach().mean())
