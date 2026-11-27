@@ -1,163 +1,127 @@
 import math
-from typing import Any
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
-class ElectrodePositionEncoder(nn.Module):
+class EEGConv(nn.Module):
     def __init__(
         self,
-        embedding_dim: int,
-        num_frequencies: int,
-        scale: float = 110.0,
-    ) -> None:
-        super().__init__()
-        if scale <= 0:
-            raise ValueError("scale must be positive")
-        self.embedding_dim = embedding_dim
-        self.scale = scale
-        frequencies = 2.0 ** torch.arange(num_frequencies)
-        self.register_buffer("frequencies", frequencies)
-        fourier_dim = 3 * num_frequencies * 2
-        self.projection = nn.Linear(fourier_dim, embedding_dim)
-
-    def forward(self, positions: torch.Tensor) -> torch.Tensor:
-        positions = positions / self.scale
-        phase = (
-            math.pi * positions.unsqueeze(-1) * self.frequencies
-        )  # pyright: ignore[reportOperatorIssue]
-        fourier_features = torch.stack(
-            [
-                torch.sin(phase),
-                torch.cos(phase),
-            ],
-            dim=-1,
-        )
-        fourier_features = fourier_features.flatten(start_dim=2)
-        positional_features = self.projection(fourier_features)
-
-        return positional_features
-
-
-class SpatialEncoder(nn.Module):
-    def __init__(
-        self,
-        num_virtual_channels: int,
-        embedding_dim: int,
-        num_frequencies: int,
-        position_scale: float,
-    ) -> None:
-        super().__init__()
-        self.num_virtual_channels = num_virtual_channels
-        self.embedding_dim = embedding_dim
-        self.position_encoder = ElectrodePositionEncoder(
-            embedding_dim=embedding_dim,
-            num_frequencies=num_frequencies,
-            scale=position_scale,
-        )
-        self.virtual_channels = nn.Parameter(
-            torch.randn(num_virtual_channels, embedding_dim) * (embedding_dim**-0.5)
-        )
-
-    def forward(
-        self,
-        signals: torch.Tensor,
-        positions: torch.Tensor,
-        electrode_mask: torch.Tensor | None = None,
-        return_weights: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """
-        signals:        [B, T, C]
-        positions:      [B, C, 3]
-        electrode_mask: [B, C], True for valid electrodes
-
-        Returns:
-            virtual_signals: [B, T, V]
-            spatial_weights: [B, V, C] (optional)
-        """
-
-        if len(signals.shape) != 3:
-            raise ValueError("signals must have shape [B, T, C]")
-        if len(positions.shape) != 3 or positions.shape[-1] != 3:
-            raise ValueError("positions must have shape [B, C, 3]")
-        batch_size, _, num_electrodes = signals.shape
-        if positions.shape[:2] != (batch_size, num_electrodes):
-            raise ValueError(
-                "positions must match the batch size and electrode count " "of signals"
-            )
-        position_features = self.position_encoder(positions)
-        scores = torch.einsum("vd,bcd->bvc", self.virtual_channels, position_features)
-        scores = scores / (self.embedding_dim**0.5)
-        if electrode_mask is not None:
-            if electrode_mask.shape != (batch_size, num_electrodes):
-                raise ValueError("electrode_mask must have shape [B, C]")
-            if not electrode_mask.any(dim=-1).all():
-                raise ValueError(
-                    "Each sample must contain at least one valid electrode"
-                )
-            scores = scores.masked_fill(
-                ~electrode_mask[:, None, :],
-                torch.finfo(scores.dtype).min,
-            )
-        spatial_weights = torch.softmax(scores, dim=-1)
-        signals = signals.transpose(1, 2)
-        virtual_signals = torch.bmm(spatial_weights, signals)
-        virtual_signals = virtual_signals.transpose(1, 2)
-
-        if return_weights:
-            return virtual_signals, spatial_weights
-
-        return virtual_signals, None
-
-
-class TemporalConvPatchEmbedding(nn.Module):
-    def __init__(
-        self,
-        in_channles: int,
+        in_channels: int,
         out_channels: int,
         kernel_size: int,
         stride: int,
         dilation: int = 1,
         bias: bool = True,
         padding: int | None = None,
-        dropout: float | None = None,
     ) -> None:
         super().__init__()
-        if min(kernel_size, stride, dilation) < 1:
-            raise ValueError("kernel_size, stride and dilation must be >1")
-        self.in_channels = in_channles
-        self.conv1 = nn.Conv1d(
-            in_channels=in_channles,
+        self.conv1d = nn.Conv1d(
+            in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=kernel_size,
             stride=stride,
             dilation=dilation,
-            padding=padding if padding is not None else 0,
             bias=bias,
+            padding=padding if padding else 0,
         )
 
-    def forward(self, signals: torch.Tensor) -> torch.Tensor:
-        """
-        signals:        [B, T, V]
-
-        Returns:
-            patch_tokens: [B, N, D]
-        """
-
-        if signals.ndim != 3:
-            raise ValueError("signals must be [B, T, V]")
-        if signals.shape[-1] != self.in_channels:
-            raise ValueError(
-                f"expected {self.in_channels} channels, got {signals.shape[-1]}"
-            )
-        out = signals.transpose(1, 2).contiguous()  # [B, V, T]
-        out = self.conv1(out)  # [B, D, N]
-        return out.transpose(1, 2).contiguous()  # [B, N, D]
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.conv1d(x)
+        return out
 
 
-class PoseEmbedding(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int) -> None:
+class EEGBlock(nn.Module):
+    def __init__(
+        self,
+        dim: int = 256,
+        num_heads: int = 8,
+        ffn_dim: int = 1024,
+    ) -> None:
         super().__init__()
+        self.num_heads = num_heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.proj = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, ffn_dim),
+            nn.GELU(),
+            nn.Linear(ffn_dim, dim),
+        )
 
-    def forward(self, delta_pose: torch.Tensor):
-        pass
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        B, N, D = h.shape
+        head_dim = D // self.num_heads
+
+        q = self.q(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
+        k = self.k(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
+        v = self.v(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
+
+        h = F.scaled_dot_product_attention(q, k, v)
+        h = h.transpose(1, 2).reshape(B, N, D)
+        x = x + self.proj(h)
+        x = x + self.ff(self.norm2(x))
+        return x
+
+
+class EEGEncoder(nn.Module):
+    def __init__(
+        self,
+        channels: int = 32,
+        dim: int = 256,
+        kernel_size: int = 7,
+        stride: int = 4,
+        rate: float = 50.0,
+        temporal_horizon: float = 1.0,
+        num_blocks: int = 2,
+        num_heads: int = 8,
+        ffn_dim: int = 1024,
+    ) -> None:
+        super().__init__()
+        self.conv = EEGConv(
+            in_channels=channels,
+            out_channels=dim,
+            kernel_size=7,
+            stride=stride,
+            padding=kernel_size // 2,
+        )
+
+        self.rate = rate
+        freqs = (
+            2
+            * math.pi
+            * torch.logspace(
+                math.log10(1 / temporal_horizon), math.log10(rate / 2), dim // 2
+            )
+        )
+        self.register_buffer("freqs", freqs)
+
+        self.blocks = nn.ModuleList(
+            EEGBlock(dim=dim, num_heads=num_heads, ffn_dim=ffn_dim)
+            for _ in range(num_blocks)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        x = x.transpose(1, 2)
+
+        t = (
+            torch.arange(
+                x.shape[1],
+                device=x.device,
+                dtype=x.dtype,
+            )
+            / self.rate
+        )
+        angles = t[:, None] * self.freqs  # type: ignore
+        out = x + torch.cat([angles.sin(), angles.cos()], dim=-1)
+
+        for block in self.blocks:
+            out = block(out)
+
+        return out

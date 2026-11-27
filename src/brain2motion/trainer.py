@@ -32,28 +32,30 @@ class Trainer:
             self.model.train()
             epoch_loss = 0.0
 
-            for signals, target, label in dataloader:
+            for signals, target, _ in dataloader:
                 signals = signals.to(self.device, dtype=torch.float32)
                 target = target.to(self.device, dtype=torch.float32)
-
                 print(signals.shape)
-                
-                print(target.detach().mean())
-                print(target.detach().std())
-                print(target.detach().min())
-                print(target.detach().max())
-                print(target.shape)
+                pred = self.model(eeg_signals=signals)
+                print(pred.shape)
+                # print(signals.shape)
+
+                # print(target.detach().mean())
+                # print(target.detach().std())
+                # print(target.detach().min())
+                # print(target.detach().max())
+                # print(target.shape)
                 return
                 ## print(electrode_positions.shape)
-                #print(target.shape)
-                #print(target.detach().mean())
-                #print(target.detach().std())
-                #print(target.detach().min())
-                #print(target.detach().max())
-                #self.optimizer.zero_grad(set_to_none=True)
-                #prediction = self.model(
+                # print(target.shape)
+                # print(target.detach().mean())
+                # print(target.detach().std())
+                # print(target.detach().min())
+                # print(target.detach().max())
+                # self.optimizer.zero_grad(set_to_none=True)
+                # prediction = self.model(
                 #    signals=signals, positions=electrode_positions, delta_pose=target
-                #)
+                # )
                 # print(prediction.shape)
                 # print(prediction.std().item())
 
