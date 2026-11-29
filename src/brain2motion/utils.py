@@ -125,3 +125,39 @@ class EEGEncoder(nn.Module):
             out = block(out)
 
         return out
+
+
+class TargetEncoder(nn.Module):
+    def __init__(
+        self,
+        in_channels: int = 24,
+        dim: int = 256,
+        rate: float = 200.0,
+        temporal_horizon: float = 1.0,
+        band: float = 25.0,
+    ) -> None:
+        super().__init__()
+        self.rate = rate
+        self.proj = nn.Linear(in_channels, dim)
+        freqs = (
+            2
+            * math.pi
+            * torch.logspace(
+                math.log10(1 / temporal_horizon), math.log10(band), dim // 2
+            )
+        )
+        self.register_buffer("freqs", freqs)
+
+    def forward(self, y: torch.Tensor) -> torch.Tensor:
+        y = self.proj(y)
+        t = (
+            torch.arange(
+                y.shape[1],
+                device=y.device,
+                dtype=y.dtype,
+            )
+            / self.rate
+        )
+        angles = t[:, None] * self.freqs  # type: ignore
+        return y + torch.cat([angles.sin(), angles.cos()], dim=-1)
+

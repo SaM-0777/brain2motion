@@ -20,6 +20,13 @@ class Args:
     num_heads: int = 8
     ffn_dim: int = 1024
 
+    # Target encoder
+    target_channels: int = 24
+    target_dim: int = 256
+    target_rate: float = 200.0
+    target_temporal_horizon: float = 1.0
+    target_band: float = 25.0
+
     # Training
     learning_rate: float = 1e-4
     batch_size: int = 4
