@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from brain2motion.config import Args
-from brain2motion.utils import EEGEncoder, TargetEncoder
+from brain2motion.utils import EEGEncoder, TargetEncoder, TimestepEmbedding
 
 
 class Model(nn.Module):
@@ -29,10 +29,14 @@ class Model(nn.Module):
             temporal_horizon=args.target_temporal_horizon,
             band=args.target_band,
         )
+        self.timesteps_embedding = TimestepEmbedding(
+            in_dim=args.dim, out_dim=args.hidden_dim
+        )
 
     def forward(
         self,
         eeg_signals: torch.Tensor,
+        timesteps: torch.Tensor,
         targets: torch.Tensor | None = None,
     ):
         if eeg_signals.ndim != 3:
@@ -43,10 +47,7 @@ class Model(nn.Module):
         signals = self.eeg_encoder(eeg_signals)
 
         if targets is not None:
-            sample = torch.rand(B, device=targets.device, dtype=targets.dtype)
             noise = torch.randn_like(targets)
-            t = sample.view(-1, 1, 1)
+            t = timesteps.view(-1, 1, 1)
             velocity = noise - targets
-            targets = (1 - t) * targets + t * noise
-            targets = self.target_encoder(targets)
-            
+            t_embeds = self.timesteps_embedding(timesteps)

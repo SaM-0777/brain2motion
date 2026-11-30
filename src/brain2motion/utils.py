@@ -1,4 +1,5 @@
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -161,3 +162,34 @@ class TargetEncoder(nn.Module):
         angles = t[:, None] * self.freqs  # type: ignore
         return y + torch.cat([angles.sin(), angles.cos()], dim=-1)
 
+
+class TimestepEmbedding(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        time_factor: int = 1000,
+        max_period: int = 10000,
+    ) -> None:
+        super().__init__()
+
+        half = in_dim // 2
+        freqs = torch.exp(
+            -math.log(max_period)
+            * torch.arange(start=0, end=half, dtype=torch.float32)
+            / half
+        )
+        self.register_buffer("freqs", freqs)
+        self.time_factor = time_factor
+
+        self.mlp = nn.Sequential(
+            nn.Linear(in_features=in_dim, out_features=out_dim),
+            nn.SiLU(),
+            nn.Linear(in_features=in_dim, out_features=out_dim),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        t = t * self.time_factor
+        angles = t[:None] * self.freqs  # type: ignore
+        features = torch.cat([angles.sin(), angles.cos()], dim=-1)
+        return self.mlp(features)
