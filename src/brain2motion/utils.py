@@ -161,3 +161,20 @@ class TargetEncoder(nn.Module):
         angles = t[:, None] * self.freqs  # type: ignore
         return y + torch.cat([angles.sin(), angles.cos()], dim=-1)
 
+
+class TimeEmbedding(nn.Module):
+    def __init__(self, dim: int = 256) -> None:
+        super().__init__()
+        half = dim // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(half, dtype=torch.float32) / (half - 1)
+        )
+        self.register_buffer("freqs", freqs)
+        self.linear1 = nn.Linear(dim, dim)
+        self.act = nn.SiLU()
+        self.linear2 = nn.Linear(dim, dim)
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        angles = (t * 1000.0)[:, None] * self.freqs  # type: ignore
+        features = torch.cat([angles.sin(), angles.cos()], dim=-1)
+        return self.linear2(self.act(self.linear1(features)))

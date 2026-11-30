@@ -27,6 +27,10 @@ class Args:
     target_temporal_horizon: float = 1.0
     target_band: float = 25.0
 
+    # Transformer
+    num_transformer_blocks: int = 6
+    sampling_steps: int = 50
+
     # Training
     learning_rate: float = 1e-4
     batch_size: int = 4
