@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+from tqdm import tqdm
 from torch.utils.data import DataLoader
 
 try:
@@ -309,6 +310,14 @@ class Trainer:
             skip = start_step if epoch == start_epoch else 0
 
             running, seen, started = 0.0, 0, time.time()
+            bar = tqdm(
+                total=steps_per_epoch,
+                initial=skip,
+                desc=f"epoch {epoch}/{self.epochs}",
+                unit="step",
+                dynamic_ncols=True,
+                leave=False,
+            )
 
             for step_in_epoch, (signals, targets, _) in enumerate(
                 itertools.islice(loader, skip, None), start=skip + 1
@@ -344,6 +353,8 @@ class Trainer:
                     else 0.99 * self.loss_ema + 0.01 * loss.item()
                 )
 
+                bar.update(1)
+
                 if self.global_step % self.log_every == 0:
                     elapsed = time.time() - started
                     metrics = {
@@ -365,16 +376,20 @@ class Trainer:
                     }
 
                     self._log(metrics)
-                    print(
-                        f"epoch {epoch}/{self.epochs}  step {step_in_epoch}/{steps_per_epoch}  "
-                        f"loss {loss.item():.4f}  ema {self.loss_ema:.4f}  "
-                        f"lr {self.scheduler.get_last_lr()[0]:.2e}  "
-                        f"grad {grad_norm.item():.2f}  {elapsed:.0f}s"
+                    bar.set_postfix(
+                        {
+                            "loss": f"{loss.item():.4f}",
+                            "ema": f"{self.loss_ema:.4f}",
+                            "lr": f"{self.scheduler.get_last_lr()[0]:.2e}",
+                            "grad": f"{grad_norm.item():.2f}",
+                        },
+                        refresh=True,
                     )
 
                 if self.save_every > 0 and self.global_step % self.save_every == 0:
                     self._save("last.pth", epoch, step_in_epoch, best_val, total_steps)
 
+            bar.close()
             elapsed = time.time() - started
             summary = {
                 "epoch/train_loss": running / seen,
