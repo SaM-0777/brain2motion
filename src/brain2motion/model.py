@@ -73,15 +73,15 @@ class Model(nn.Module):
 
         B, _, _ = eeg_signals.shape
 
-        signals = self.eeg_encoder(eeg_signals)  # [B, eeg_rate, 256]
+        signals = self.eeg_encoder(eeg_signals)
 
         sample = torch.rand(B, device=targets.device, dtype=targets.dtype)
         noise = torch.randn_like(targets)
         t = sample.view(-1, 1, 1)
         velocity = noise - targets
-        t_emb = self.time_embedding(sample)  # [B, 256]
+        t_emb = self.time_embedding(sample)
         noisy_targets = (1 - t) * targets + t * noise
-        motion = self.target_encoder(noisy_targets)  # [B, target_rate, 256]
+        motion = self.target_encoder(noisy_targets)
 
         for block in self.blocks:
             signals, motion = block(
@@ -99,9 +99,14 @@ class Model(nn.Module):
         batch = eeg_signals.shape[0]
 
         eeg = self.eeg_encoder(eeg_signals)
+        eeg_cos = self.rope_cos[: self.num_eeg_tokens]  # type: ignore[index]
+        eeg_sin = self.rope_sin[: self.num_eeg_tokens]  # type: ignore[index]
+        motion_cos = self.rope_cos[self.num_eeg_tokens :]  # type: ignore[index]
+        motion_sin = self.rope_sin[self.num_eeg_tokens :]  # type: ignore[index]
+
         cache = []
         for block in self.blocks:
-            eeg, keys, values = block.forward_eeg(eeg)
+            eeg, keys, values = block.forward_eeg(eeg, eeg_cos, eeg_sin)  # type: ignore
             cache.append((keys, values))
 
         motion = torch.randn(
@@ -123,7 +128,7 @@ class Model(nn.Module):
             cond = self.time_embedding(level)
             tokens = self.target_encoder(motion)
             for block, kv in zip(self.blocks, cache):
-                tokens = block.forward_target(tokens, kv, cond)
+                tokens = block.forward_target(tokens, kv, cond, motion_cos, motion_sin)  # type: ignore
             motion = motion - step_size * self.head(tokens)
 
         return motion.clamp(-6.0, 6.0)

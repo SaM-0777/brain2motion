@@ -88,9 +88,15 @@ class TransformerBlock(nn.Module):
         targets = targets + ffn_gate[:, None] * self.ff(target_norm)
         return signals, targets
 
-    def forward_eeg(self, eeg: torch.Tensor):
+    def forward_eeg(
+        self,
+        eeg: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+    ):
         h = self.norm1(eeg)
         q, k, v = self._project(h)
+        q, k = apply_rope(q, k, rope_cos, rope_sin)
         eeg = eeg + self.proj(
             self._merge_attention_heads(F.scaled_dot_product_attention(q, k, v))
         )
@@ -102,6 +108,8 @@ class TransformerBlock(nn.Module):
         target: torch.Tensor,
         cache: tuple[torch.Tensor, torch.Tensor],
         cond: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
     ) -> torch.Tensor:
         keys, values = cache
         attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate = (
@@ -110,6 +118,7 @@ class TransformerBlock(nn.Module):
 
         h = self.norm1(target) * (1 + attn_scale[:, None]) + attn_shift[:, None]
         q, k, v = self._project(h)
+        q, k = apply_rope(q, k, rope_cos, rope_sin)
         attended = F.scaled_dot_product_attention(
             q,
             torch.cat([keys, k], dim=2),
