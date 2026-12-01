@@ -15,9 +15,10 @@ def calculate_rope(
 
 
 def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    half = x.shape[-1] // 2
-    first, second = x[..., :half], x[..., half:]
-    return torch.cat([first * cos - second * sin, second * cos + first * sin], dim=-1)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack(
+        [even * cos - odd * sin, odd * cos + even * sin], dim=-1
+    ).flatten(-2)
 
 
 def apply_rope(q, k, cos, sin):
