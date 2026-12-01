@@ -2,16 +2,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from brain2motion.rope import apply_rope
+
 
 class TransformerBlock(nn.Module):
-    def __init__(
-        self,
-        dim: int = 256,
-        num_heads: int = 8,
-        ffn_dim: int = 1024,
-        num_eeg_tokens: int = 50,
-        num_target_tokens: int = 200,
-    ) -> None:
+    def __init__(self, dim: int = 256, num_heads: int = 8, ffn_dim: int = 1024) -> None:
         super().__init__()
         self.num_heads = num_heads
 
@@ -30,18 +25,6 @@ class TransformerBlock(nn.Module):
 
         self.act = nn.SiLU()
         self.modulation = nn.Linear(dim, 6 * dim)
-        nn.init.zeros_(self.modulation.weight)
-        nn.init.zeros_(self.modulation.bias)
-
-        total = num_eeg_tokens + num_target_tokens
-        mask = torch.zeros(total, total, dtype=torch.bool)
-        mask[:num_eeg_tokens, :num_eeg_tokens] = True
-        mask[num_eeg_tokens:, :] = True
-        self.register_buffer("mask", mask, persistent=False)
-
-        eeg_rows = torch.zeros(1, total, 1)
-        eeg_rows[:, :num_eeg_tokens] = 1.0
-        self.register_buffer("eeg_rows", eeg_rows, persistent=False)
 
     def _project(self, h):
         B, N, D = h.shape
@@ -51,37 +34,66 @@ class TransformerBlock(nn.Module):
         v = self.v(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
         return q, k, v
 
+    def _merge_attention_heads(self, heads):
+        return heads.transpose(1, 2).reshape(heads.shape[0], heads.shape[2], -1)
+
     def _modulation(self, cond):
         return self.modulation(self.act(cond)).chunk(6, dim=-1)
 
-    def _target_rows_only(self, shift, scale, gate):
-        target_rows = 1 - self.eeg_rows
-        shift = shift[:, None] * target_rows
-        scale = scale[:, None] * target_rows
-        gate = torch.where(self.eeg_rows.bool(), torch.ones_like(shift), gate[:, None])
-        return shift, scale, gate
+    def forward(
+        self,
+        signals: torch.Tensor,
+        targets: torch.Tensor,
+        cond: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+    ):
+        attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate = (
+            self._modulation(cond)
+        )
 
-    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate = self._modulation(cond)
-        attn_shift, attn_scale, attn_gate = self._target_rows_only(attn_shift, attn_scale, attn_gate)
-        ffn_shift, ffn_scale, ffn_gate = self._target_rows_only(ffn_shift, ffn_scale, ffn_gate)
+        signal_norm = self.norm1(signals)
+        target_norm = (
+            self.norm1(targets) * (1 + attn_scale[:, None]) + attn_shift[:, None]
+        )
 
-        h = self.norm1(x) * (1 + attn_scale) + attn_shift
-        q, k, v = self._project(h)
-        h = F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask)
-        h = h.transpose(1, 2).reshape(x.shape)
-        x = x + attn_gate * self.proj(h)
+        signal_q, signal_k, signal_v = self._project(signal_norm)
+        target_q, target_k, target_v = self._project(target_norm)
 
-        h = self.norm2(x) * (1 + ffn_scale) + ffn_shift
-        x = x + ffn_gate * self.ff(h)
-        return x
+        q = torch.cat([signal_q, target_q], dim=2)
+        k = torch.cat([signal_k, target_k], dim=2)
+        v = torch.cat([signal_v, target_v], dim=2)
+
+        q, k = apply_rope(q, k, rope_cos, rope_sin)
+
+        signal_seqlen = signals.shape[1]
+        targets_seqlen = targets.shape[1]
+        total = signal_seqlen + targets_seqlen
+        mask = torch.ones(total, total, dtype=torch.bool, device=signals.device)
+        mask[:signal_seqlen, signal_seqlen:] = False
+
+        attention = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        signal_attention = attention[:, :, :signal_seqlen]
+        target_attention = attention[:, :, signal_seqlen:]
+
+        signals = signals + self.proj(self._merge_attention_heads(signal_attention))
+        targets = targets + attn_gate[:, None] * self.proj(
+            self._merge_attention_heads(target_attention)
+        )
+
+        signals = signals + self.ff(self.norm2(signals))
+        target_norm = (
+            self.norm2(targets) * (1 + ffn_scale[:, None]) + ffn_shift[:, None]
+        )
+        targets = targets + ffn_gate[:, None] * self.ff(target_norm)
+        return signals, targets
 
     def forward_eeg(self, eeg: torch.Tensor):
         h = self.norm1(eeg)
         q, k, v = self._project(h)
-        h = F.scaled_dot_product_attention(q, k, v)
-        h = h.transpose(1, 2).reshape(eeg.shape)
-        eeg = eeg + self.proj(h)
+        eeg = eeg + self.proj(
+            self._merge_attention_heads(F.scaled_dot_product_attention(q, k, v))
+        )
         eeg = eeg + self.ff(self.norm2(eeg))
         return eeg, k, v
 
@@ -92,15 +104,20 @@ class TransformerBlock(nn.Module):
         cond: torch.Tensor,
     ) -> torch.Tensor:
         keys, values = cache
-        attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate = self._modulation(cond)
+        attn_shift, attn_scale, attn_gate, ffn_shift, ffn_scale, ffn_gate = (
+            self._modulation(cond)
+        )
 
         h = self.norm1(target) * (1 + attn_scale[:, None]) + attn_shift[:, None]
         q, k, v = self._project(h)
-        k = torch.cat([keys, k], dim=2)
-        v = torch.cat([values, v], dim=2)
-        h = F.scaled_dot_product_attention(q, k, v)
-        h = h.transpose(1, 2).reshape(target.shape)
-        target = target + attn_gate[:, None] * self.proj(h)
+        attended = F.scaled_dot_product_attention(
+            q,
+            torch.cat([keys, k], dim=2),
+            torch.cat([values, v], dim=2),
+        )
+        target = target + attn_gate[:, None] * self.proj(
+            self._merge_attention_heads(attended)
+        )
 
         h = self.norm2(target) * (1 + ffn_scale[:, None]) + ffn_shift[:, None]
         target = target + ffn_gate[:, None] * self.ff(h)

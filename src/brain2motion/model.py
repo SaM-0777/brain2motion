@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 
 from brain2motion.config import Args
+from brain2motion.rope import calculate_rope
 from brain2motion.transformer import TransformerBlock
 from brain2motion.utils import EEGEncoder, TargetEncoder, TimeEmbedding
 
@@ -31,15 +32,27 @@ class Model(nn.Module):
             band=args.target_band,
         )
         self.time_embedding = TimeEmbedding(dim=args.dim)
+
         self.num_eeg_tokens = int(round(args.temporal_horizon * args.rate))
-        self.num_target_tokens = int(round(args.target_temporal_horizon * args.target_rate))
+        self.num_target_tokens = int(
+            round(args.target_temporal_horizon * args.target_rate)
+        )
+
+        head_dim = args.dim // args.num_heads
+        eeg_pos = (torch.arange(self.num_eeg_tokens) + 0.5) * (
+            args.target_rate / args.rate
+        )
+        target_pos = torch.arange(self.num_target_tokens) + 0.5
+        pos = torch.cat([eeg_pos, target_pos])
+        cos, sin = calculate_rope(pos, head_dim, theta=args.rope_theta)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
         self.blocks = nn.ModuleList(
             TransformerBlock(
                 dim=args.dim,
                 num_heads=args.num_heads,
                 ffn_dim=args.ffn_dim,
-                num_eeg_tokens=self.num_eeg_tokens,
-                num_target_tokens=self.num_target_tokens,
             )
             for _ in range(args.num_transformer_blocks)
         )
@@ -53,34 +66,35 @@ class Model(nn.Module):
     def forward(
         self,
         eeg_signals: torch.Tensor,
-        targets: torch.Tensor | None = None,
-    ):
+        targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if eeg_signals.ndim != 3:
             raise ValueError(f"EEG signals input must have the shape [B, C, T]")
 
-        B, T, C = eeg_signals.shape
+        B, _, _ = eeg_signals.shape
 
-        if targets is None:
-            return self.sample(eeg_signals)
-
-        signals = self.eeg_encoder(eeg_signals)
+        signals = self.eeg_encoder(eeg_signals)  # [B, eeg_rate, 256]
 
         sample = torch.rand(B, device=targets.device, dtype=targets.dtype)
         noise = torch.randn_like(targets)
         t = sample.view(-1, 1, 1)
         velocity = noise - targets
-        t_emb = self.time_embedding(sample)
-
+        t_emb = self.time_embedding(sample)  # [B, 256]
         noisy_targets = (1 - t) * targets + t * noise
-        tokens = torch.cat([signals, self.target_encoder(noisy_targets)], dim=1)
-        for block in self.blocks:
-            tokens = block(tokens, t_emb)
+        motion = self.target_encoder(noisy_targets)  # [B, target_rate, 256]
 
-        prediction = self.head(tokens[:, self.num_eeg_tokens :])
+        for block in self.blocks:
+            signals, motion = block(
+                signals, motion, t_emb, self.rope_cos, self.rope_sin
+            )
+
+        prediction = self.head(motion)
         return prediction, velocity
 
     @torch.no_grad()
-    def sample(self, eeg_signals: torch.Tensor, steps: int | None = None) -> torch.Tensor:
+    def sample(
+        self, eeg_signals: torch.Tensor, steps: int | None = None
+    ) -> torch.Tensor:
         steps = steps or self.sampling_steps
         batch = eeg_signals.shape[0]
 

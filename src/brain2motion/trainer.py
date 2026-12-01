@@ -32,12 +32,12 @@ class Trainer:
             self.model.train()
             epoch_loss = 0.0
 
-            for signals, target, _ in dataloader:
+            for signals, targets, _ in dataloader:
                 signals = signals.to(self.device, dtype=torch.float32)
-                target = target.to(self.device, dtype=torch.float32)
-                print(signals.shape)
-                pred = self.model(eeg_signals=signals)
-                print(pred.shape)
+                targets = targets.to(self.device, dtype=torch.float32)
+                #print(signals.shape)
+                pred, _ = self.model(eeg_signals=signals, targets=targets)
+                #print(pred.shape)
                 # print(signals.shape)
 
                 # print(target.detach().mean())
@@ -63,7 +63,7 @@ class Trainer:
                 # loss.backward()
                 # self.optimizer.step()
                 # epoch_loss += loss.item()
-                return
+                #return
 
             # epoch_loss /= len(dataloader)
             # print(f"Epoch [{epoch + 1}/{self.epochs}] " f"Loss: {epoch_loss:.6f}")

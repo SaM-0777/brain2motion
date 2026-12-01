@@ -27,7 +27,7 @@ class Args:
     target_temporal_horizon: float = 1.0
     target_band: float = 25.0
 
-    # Transformer
+    rope_theta: float = 100.0
     num_transformer_blocks: int = 6
     sampling_steps: int = 50
 
