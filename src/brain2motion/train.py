@@ -9,6 +9,7 @@ from brain2motion.model import Model
 from brain2motion.trainer import Trainer
 
 DATA_ROOT = "data"
+STATS_PATH = Path("target_stats.json")
 
 TRAIN_SPLIT = 0.8
 VAL_SPLIT = 0.1
@@ -24,16 +25,31 @@ def main(args: Args):
         val_split=VAL_SPLIT,
         test_split=TEST_SPLIT,
         seed=args.seed,
+        stats_path=STATS_PATH,
     )
 
-    assert train_dataset, f"Unable to create train dataset"
-
     model = Model(args)
+    parameters = sum(p.numel() for p in model.parameters())
+
+    assert train_dataset is not None and val_dataset is not None
+
+    print(
+        f"train {len(train_dataset)} windows / {len(set(train_dataset.segment_ids()))} segments  "
+        f"val {len(val_dataset)}  test {len(test_dataset)}"  # type: ignore
+    )
+    print(
+        f"model {parameters:,} parameters  dim {args.dim}  blocks "
+        f"{args.num_transformer_blocks}  batch {args.batch_size}  epochs {args.epochs}  "
+        f"device {args.device}"
+    )
 
     trainer = Trainer(args=args, model=model)
-    trainer.train(train_dataset=train_dataset)
+    best_val = trainer.train(train_dataset=train_dataset, val_dataset=val_dataset)
+
+    print(
+        f"best val mse {best_val:.4f}  checkpoints in {Path(args.checkpoint_dir).resolve()}"
+    )
 
 
 if __name__ == "__main__":
-    args = tyro.cli(Args)
-    main(args)
+    main(tyro.cli(Args))

@@ -67,6 +67,8 @@ class Model(nn.Module):
         self,
         eeg_signals: torch.Tensor,
         targets: torch.Tensor,
+        t: torch.Tensor | None = None,
+        noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if eeg_signals.ndim != 3:
             raise ValueError(f"EEG signals input must have the shape [B, C, T]")
@@ -75,12 +77,20 @@ class Model(nn.Module):
 
         signals = self.eeg_encoder(eeg_signals)
 
-        sample = torch.rand(B, device=targets.device, dtype=targets.dtype)
-        noise = torch.randn_like(targets)
-        t = sample.view(-1, 1, 1)
+        times = (
+            torch.rand(B, device=targets.device, dtype=targets.dtype)
+            if t is None
+            else t
+        )
+        noise = torch.randn_like(targets) if noise is None else noise
+
+        times = times.to(device=targets.device, dtype=targets.dtype)
+        noise = noise.to(device=targets.device, dtype=targets.dtype)
+
+        level = times.view(-1, 1, 1)
         velocity = noise - targets
-        t_emb = self.time_embedding(sample)
-        noisy_targets = (1 - t) * targets + t * noise
+        t_emb = self.time_embedding(times)
+        noisy_targets = (1 - level) * targets + level * noise
         motion = self.target_encoder(noisy_targets)
 
         for block in self.blocks:

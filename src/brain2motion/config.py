@@ -33,8 +33,25 @@ class Args:
 
     # Training
     learning_rate: float = 1e-4
+    weight_decay: float = 0.01
+    grad_clip: float = 1.0
+    warmup_ratio: float = 0.02
+    min_lr_ratio: float = 0.1
     batch_size: int = 4
     num_dataset_workers: int = 0
     epochs: int = 10
+    val_every: int = 1
+
+    # Logging
+    log_every: int = 5
+    log_wandb: bool = False
+    wandb_project: str = "brain2motion"
+    wandb_run_name: str = ""
+
+    # Checkpointing
+    checkpoint_dir: str = "checkpoints"
+    save_every: int = 0
+    resume: str | None = None
+
     device: Literal["cuda", "mps", "cpu"] = "cuda"
     dtype: Literal["bfloat16", "fp32", "fp16"] = "bfloat16"

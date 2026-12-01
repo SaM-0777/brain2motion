@@ -12,3 +12,5 @@ wheels/
 *.txt
 
 data/
+checkpoints/
+wandb/
