@@ -32,15 +32,21 @@ class Args:
     sampling_steps: int = 50
 
     # Training
-    learning_rate: float = 1e-4
+    learning_rate: float = 2e-4
     weight_decay: float = 0.01
     grad_clip: float = 1.0
-    warmup_ratio: float = 0.02
+    warmup_ratio: float = 0.1
     min_lr_ratio: float = 0.1
-    batch_size: int = 4
+    batch_size: int = 32
     num_dataset_workers: int = 0
     epochs: int = 10
     val_every: int = 1
+
+    # Diagnostics
+    num_loss_buckets: int = 10      # epochs report the loss split by noise level
+    sample_windows: int = 64        # held-out windows the sampler is scored on
+    sample_draws: int = 4           # independent sample() draws per window
+    sample_every: int = 1           # epochs between sampler evaluations, 0 to disable
 
     # Logging
     log_every: int = 5

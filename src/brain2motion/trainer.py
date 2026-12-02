@@ -58,6 +58,7 @@ class Trainer:
         self.generator.manual_seed(args.seed)
         self.run_id: str | None = None
         self.global_step = 0
+        self.num_buckets = args.num_loss_buckets
         self.loss_ema: float | None = None
 
         self.model.to(self.device)
@@ -151,6 +152,10 @@ class Trainer:
                 )[0, 1].item(),
                 "t_mean": times.mean().item(),
                 "t_std": times.std().item(),
+                "per_sample": error.mean(dim=(1, 2)).cpu(),
+                "buckets": (
+                    times.clamp(0.0, 1.0 - 1e-6) * self.num_buckets
+                ).long().cpu(),
             }
 
     def _save(
@@ -241,6 +246,8 @@ class Trainer:
             "correlation": 0.0,
         }
         seen = 0
+        bucket_loss = torch.zeros(self.num_buckets)
+        bucket_count = torch.zeros(self.num_buckets)
 
         for signals, targets, _ in loader:
             signals = signals.to(self.device, dtype=torch.float32)
@@ -256,6 +263,8 @@ class Trainer:
             batch = signals.shape[0]
             for key in totals:
                 totals[key] += stats[key] * batch
+            bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
+            bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
             seen += batch
 
         if was_training:
@@ -263,7 +272,76 @@ class Trainer:
 
         metrics = {f"val/{key}": value / seen for key, value in totals.items()}
         metrics["val/loss"] = metrics.pop("val/mse")
+        for bucket in range(self.num_buckets):
+            if bucket_count[bucket] > 0:
+                metrics[f"val/loss_t_b{bucket:02d}"] = (
+                    bucket_loss[bucket] / bucket_count[bucket]
+                ).item()
         return metrics
+
+    @torch.no_grad()
+    def sample_quality(self, val_dataset) -> dict:
+        """Score what the sampler produces on held-out windows.
+
+        The model runs in eval mode for `sample_draws` independent draws of the
+        same `sample_windows` windows, all in the scaled target space: an error of
+        1.0 is one target standard deviation, so these are comparable with the
+        loss on the same axis.
+        """
+        if self.args.sample_windows <= 0 or self.args.sample_draws <= 0:
+            return {}
+
+        generator = torch.Generator().manual_seed(self.args.seed)
+        count = min(self.args.sample_windows, len(val_dataset))
+        picked = torch.randperm(len(val_dataset), generator=generator)[:count].tolist()
+
+        signals = torch.stack([val_dataset[i][0] for i in picked])
+        targets = torch.stack([val_dataset[i][1] for i in picked])
+        signals = signals.to(self.device, dtype=torch.float32)
+        targets = targets.to(self.device, dtype=torch.float32)
+
+        was_training = self.model.training
+        self.model.eval()
+        started = time.time()
+        draws = torch.stack(
+            [
+                self.model.sample(signals, steps=self.args.sampling_steps)
+                for _ in range(self.args.sample_draws)
+            ]
+        )
+        if was_training:
+            self.model.train()
+
+        channels = targets.shape[-1]
+        error = (draws - targets).square().mean(dim=(2, 3))  # (draws, windows)
+        best = error.min(dim=0).values.mean()
+        mean_draw = error.mean()
+
+        generated = draws.reshape(-1, channels)
+        reference = targets.reshape(-1, channels)
+        levels = torch.linspace(0.0, 1.0, 51, device=targets.device)
+        w1 = (
+            torch.quantile(generated, levels, dim=0)
+            - torch.quantile(reference, levels, dim=0)
+        ).abs().mean()
+
+        spread = draws.std(dim=0, unbiased=False).mean()
+        target_std = targets.std(unbiased=False)
+
+        return {
+            "sample/best_of_k_mse": best.item(),
+            "sample/draw_mse": mean_draw.item(),
+            "sample/mode_gain": (best / mean_draw.clamp_min(1e-9)).item(),
+            "sample/dispersion": (spread / target_std.clamp_min(1e-9)).item(),
+            "sample/w1": w1.item(),
+            "sample/mean_bias": (
+                generated.mean(dim=0) - reference.mean(dim=0)
+            ).abs().mean().item(),
+            "sample/final_step_mse": (
+                draws[0][:, -1] - targets[:, -1]
+            ).square().mean().item(),
+            "sample/seconds": time.time() - started,
+        }
 
     def _init_wandb(self) -> None:
         if not self.log_wandb:
@@ -310,6 +388,8 @@ class Trainer:
             skip = start_step if epoch == start_epoch else 0
 
             running, seen, started = 0.0, 0, time.time()
+            bucket_loss = torch.zeros(self.num_buckets)
+            bucket_count = torch.zeros(self.num_buckets)
             bar = tqdm(
                 total=steps_per_epoch,
                 initial=skip,
@@ -346,6 +426,8 @@ class Trainer:
                 seen += batch
 
                 stats = self._statistics(prediction, velocity, times)
+                bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
+                bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
 
                 self.loss_ema = (
                     loss.item()
@@ -396,7 +478,20 @@ class Trainer:
                 "epoch/time_s": elapsed,
                 "epoch/index": epoch,
             }
+            for bucket in range(self.num_buckets):
+                if bucket_count[bucket] > 0:
+                    summary[f"train/loss_t_b{bucket:02d}"] = (
+                        bucket_loss[bucket] / bucket_count[bucket]
+                    ).item()
             print(f"epoch {epoch}  train loss {running / seen:.4f}  ({elapsed:.0f}s)")
+            print(
+                "  t-buckets low→high t: "
+                + "  ".join(
+                    f"{summary[f'train/loss_t_b{b:02d}']:.3f}"
+                    for b in range(self.num_buckets)
+                    if f"train/loss_t_b{b:02d}" in summary
+                )
+            )
 
             if val_dataset is not None and epoch % self.val_every == 0:
                 metrics = self.evaluate(val_dataset)
@@ -412,6 +507,22 @@ class Trainer:
                     f"epoch {epoch}  val loss {val_loss:.4f}  val mae {val_mae:.4f}  "
                     f"best {best_val:.4f}"
                 )
+
+            if (
+                val_dataset is not None
+                and self.args.sample_every > 0
+                and epoch % self.args.sample_every == 0
+            ):
+                quality = self.sample_quality(val_dataset)
+                if quality:
+                    summary.update(quality)
+                    print(
+                        f"epoch {epoch}  sample best-of-{self.args.sample_draws} "
+                        f"{quality['sample/best_of_k_mse']:.4f}  dispersion "
+                        f"{quality['sample/dispersion']:.2f}  w1 "
+                        f"{quality['sample/w1']:.3f}  "
+                        f"({quality['sample/seconds']:.1f}s)"
+                    )
 
             self._log(summary)
             self._save("last.pth", epoch, steps_per_epoch, best_val, total_steps)
