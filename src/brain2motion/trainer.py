@@ -1,14 +1,18 @@
 import contextlib
 import itertools
+import json
 import math
+import os
 import random
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
+from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 from torch.utils.data import DataLoader
 
@@ -158,6 +162,23 @@ class Trainer:
                 ).long().cpu(),
             }
 
+    def _paths(self, name: str) -> dict[str, Path]:
+        stem = Path(name).stem
+        return {
+            "model": self.checkpoint_dir / f"{stem}.safetensors",
+            "optimizer": self.checkpoint_dir / f"{stem}.optimizer.pt",
+            "rng": self.checkpoint_dir / f"{stem}.rng.pt",
+            "scheduler": self.checkpoint_dir / f"{stem}.scheduler.pt",
+            "state": self.checkpoint_dir / f"{stem}.json",
+        }
+
+    @staticmethod
+    def _atomic(path: Path, write: Callable[[Path], object]) -> None:
+        temporary = path.with_name(f"{path.stem}.tmp{path.suffix}")
+        write(temporary)
+        os.replace(temporary, path)
+        os.chmod(path, 0o644)
+
     def _save(
         self,
         name: str,
@@ -167,64 +188,95 @@ class Trainer:
         total_steps: int,
     ) -> None:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "model": self.model.state_dict(),
-                "optimizer": self.optimizer.state_dict(),
-                "scheduler": self.scheduler.state_dict(),
-                "epoch": epoch,
-                "step_in_epoch": step_in_epoch,
-                "global_step": self.global_step,
-                "best_val": best_val,
-                "total_steps": total_steps,
-                "loss_ema": self.loss_ema,
-                "rng": self._rng_state(),
-                "wandb_run_id": self.run_id,
-                "args": asdict(self.args),
-            },
-            self.checkpoint_dir / name,
+        paths = self._paths(name)
+
+        weights = {
+            key: value.contiguous() for key, value in self.model.state_dict().items()
+        }
+        self._atomic(paths["model"], lambda path: save_file(weights, str(path)))
+        self._atomic(
+            paths["optimizer"], lambda path: torch.save(self.optimizer.state_dict(), path)
+        )
+        self._atomic(paths["rng"], lambda path: torch.save(self._rng_state(), path))
+        self._atomic(
+            paths["scheduler"], lambda path: torch.save(self.scheduler.state_dict(), path)
+        )
+
+        state = {
+            "format": "brain2motion-1",
+            "epoch": epoch,
+            "step_in_epoch": step_in_epoch,
+            "global_step": self.global_step,
+            "best_val": best_val,
+            "total_steps": total_steps,
+            "loss_ema": self.loss_ema,
+            "wandb_run_id": self.run_id,
+            "args": asdict(self.args),
+        }
+        self._atomic(
+            paths["state"], lambda path: path.write_text(json.dumps(state, indent=2, default=str))
         )
 
     def _load(self, total_steps: int, steps_per_epoch: int):
         if not self.args.resume:
             self.args.resume = "checkpoints"
 
-        path = Path(self.args.resume)
-        if not path.exists():
-            raise FileNotFoundError(f"no checkpoint at {path}")
+        resume = Path(self.args.resume)
+        if resume.is_dir():
+            resume = resume / "last.safetensors"
+        if resume.suffix != ".safetensors":
+            resume = resume.with_suffix(".safetensors")
+        if not resume.exists():
+            raise FileNotFoundError(f"no checkpoint at {resume}")
 
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        paths = self._paths(resume.name)
+        missing = [path.name for path in paths.values() if not path.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"incomplete checkpoint at {resume}, missing {', '.join(missing)}"
+            )
 
-        self.model.load_state_dict(checkpoint["model"])
-        self.optimizer.load_state_dict(checkpoint["optimizer"])
-        self._set_rng_state(checkpoint["rng"])
+        self.model.load_state_dict(load_file(str(paths["model"])))
+        self._set_rng_state(
+            torch.load(paths["rng"], map_location="cpu", weights_only=True)
+        )
+        scheduler_state = torch.load(
+            paths["scheduler"], map_location="cpu", weights_only=True
+        )
+        state = json.loads(paths["state"].read_text())
 
-        self.global_step = checkpoint.get("global_step", 0)
-        self.loss_ema = checkpoint.get("loss_ema")
-        self.run_id = checkpoint.get("wandb_run_id")
-        best_val = checkpoint.get("best_val", float("inf"))
+        self.global_step = state.get("global_step", 0)
+        self.loss_ema = state.get("loss_ema")
+        self.run_id = state.get("wandb_run_id")
+        best_val = state.get("best_val", float("inf"))
 
-        saved_total = checkpoint.get("total_steps", total_steps)
+        saved_total = state.get("total_steps", total_steps)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optimizer, self._lr_lambda(total_steps)
         )
+        self.optimizer.load_state_dict(
+            torch.load(paths["optimizer"], map_location="cpu", weights_only=True)
+        )
         if saved_total == total_steps:
-            self.scheduler.load_state_dict(checkpoint["scheduler"])
+            self.scheduler.load_state_dict(scheduler_state)
         else:
             print(
                 f"schedule rebuilt for {total_steps} steps, the checkpoint was built for "
                 f"{saved_total}; resuming at step {self.global_step} of the new plan"
             )
-            self.scheduler.last_epoch = self.global_step
+            self.scheduler.last_epoch = self.global_step - 1
+            schedule = self._lr_lambda(total_steps)
+            for group, base in zip(self.optimizer.param_groups, self.scheduler.base_lrs):
+                group["lr"] = base * schedule(self.global_step)
 
-        start_epoch = checkpoint["epoch"]
-        start_step = checkpoint["step_in_epoch"]
+        start_epoch = state["epoch"]
+        start_step = state["step_in_epoch"]
         if start_step >= steps_per_epoch:
             start_epoch += 1
             start_step = 0
 
         print(
-            f"resumed {path} at epoch {start_epoch} step {start_step} "
+            f"resumed {resume} at epoch {start_epoch} step {start_step} "
             f"global step {self.global_step} best val {best_val:.4f}"
         )
         return start_epoch, start_step, best_val, total_steps
@@ -469,7 +521,7 @@ class Trainer:
                     )
 
                 if self.save_every > 0 and self.global_step % self.save_every == 0:
-                    self._save("last.pth", epoch, step_in_epoch, best_val, total_steps)
+                    self._save("last.safetensors", epoch, step_in_epoch, best_val, total_steps)
 
             bar.close()
             elapsed = time.time() - started
@@ -501,7 +553,7 @@ class Trainer:
                 if val_loss < best_val:
                     best_val = val_loss
                     self._save(
-                        "best.pth", epoch, steps_per_epoch, best_val, total_steps
+                        "best.safetensors", epoch, steps_per_epoch, best_val, total_steps
                     )
                 print(
                     f"epoch {epoch}  val loss {val_loss:.4f}  val mae {val_mae:.4f}  "
@@ -525,7 +577,7 @@ class Trainer:
                     )
 
             self._log(summary)
-            self._save("last.pth", epoch, steps_per_epoch, best_val, total_steps)
+            self._save("last.safetensors", epoch, steps_per_epoch, best_val, total_steps)
 
         if self.log_wandb and wandb is not None:
             wandb.finish()
