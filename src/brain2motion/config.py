@@ -18,7 +18,7 @@ class Args:
     temporal_horizon: float = 1.0
     num_blocks: int = 2
     num_heads: int = 8
-    ffn_dim: int = 1024
+    hidden_dim: int = 1024
 
     # Target encoder
     target_channels: int = 24
@@ -28,11 +28,11 @@ class Args:
     target_band: float = 25.0
 
     rope_theta: float = 100.0
-    num_transformer_blocks: int = 6
+    num_transformer_blocks: int = 16
     sampling_steps: int = 50
 
     # Training
-    learning_rate: float = 2e-4
+    learning_rate: float = 1e-4
     weight_decay: float = 0.01
     grad_clip: float = 1.0
     warmup_ratio: float = 0.1
@@ -49,7 +49,7 @@ class Args:
     sample_every: int = 1           # epochs between sampler evaluations, 0 to disable
 
     # Logging
-    log_every: int = 5
+    log_every: int = 10
     log_wandb: bool = False
     wandb_project: str = "brain2motion"
     wandb_run_name: str = ""

@@ -37,7 +37,7 @@ class EEGBlock(nn.Module):
         self,
         dim: int = 256,
         num_heads: int = 8,
-        ffn_dim: int = 1024,
+        hidden_dim: int = 1024,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -48,9 +48,9 @@ class EEGBlock(nn.Module):
         self.proj = nn.Linear(dim, dim)
         self.norm2 = nn.LayerNorm(dim)
         self.ff = nn.Sequential(
-            nn.Linear(dim, ffn_dim),
+            nn.Linear(dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(ffn_dim, dim),
+            nn.Linear(hidden_dim, dim),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -80,7 +80,7 @@ class EEGEncoder(nn.Module):
         temporal_horizon: float = 1.0,
         num_blocks: int = 2,
         num_heads: int = 8,
-        ffn_dim: int = 1024,
+        hidden_dim: int = 1024,
     ) -> None:
         super().__init__()
         self.conv = EEGConv(
@@ -102,7 +102,7 @@ class EEGEncoder(nn.Module):
         self.register_buffer("freqs", freqs)
 
         self.blocks = nn.ModuleList(
-            EEGBlock(dim=dim, num_heads=num_heads, ffn_dim=ffn_dim)
+            EEGBlock(dim=dim, num_heads=num_heads, hidden_dim=hidden_dim)
             for _ in range(num_blocks)
         )
 

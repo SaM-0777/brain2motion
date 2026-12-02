@@ -6,7 +6,7 @@ from brain2motion.rope import apply_rope
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim: int = 256, num_heads: int = 8, ffn_dim: int = 1024) -> None:
+    def __init__(self, dim: int = 256, num_heads: int = 8, hidden_dim: int = 1024) -> None:
         super().__init__()
         self.num_heads = num_heads
 
@@ -18,9 +18,9 @@ class TransformerBlock(nn.Module):
 
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False)
         self.ff = nn.Sequential(
-            nn.Linear(dim, ffn_dim),
+            nn.Linear(dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(ffn_dim, dim),
+            nn.Linear(hidden_dim, dim),
         )
 
         self.act = nn.SiLU()

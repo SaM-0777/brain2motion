@@ -22,7 +22,7 @@ class Model(nn.Module):
             temporal_horizon=args.temporal_horizon,
             num_blocks=args.num_blocks,
             num_heads=args.num_heads,
-            ffn_dim=args.ffn_dim,
+            hidden_dim=args.hidden_dim,
         )
         self.target_encoder = TargetEncoder(
             in_channels=args.target_channels,
@@ -52,7 +52,7 @@ class Model(nn.Module):
             TransformerBlock(
                 dim=args.dim,
                 num_heads=args.num_heads,
-                ffn_dim=args.ffn_dim,
+                hidden_dim=args.hidden_dim,
             )
             for _ in range(args.num_transformer_blocks)
         )
