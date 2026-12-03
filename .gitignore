@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info
+.DS_Store
 
 # Virtual environments
 .venv
@@ -14,4 +15,5 @@ wheels/
 data/
 checkpoints/
 results/
+outputs/
 wandb/
