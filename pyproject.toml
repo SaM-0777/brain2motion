@@ -16,6 +16,7 @@ dependencies = [
     "pyarrow>=26.0.1",
     "pynwb>=4.2.0",
     "safetensors>=0.8.0",
+    "scipy>=1.18.1",
     "torch>=2.15.0",
     "tyro>=1.0.17",
     "wandb>=0.31.2",
