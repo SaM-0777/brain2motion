@@ -22,7 +22,7 @@ import tyro
 from pynwb import NWBHDF5IO
 from pynwb.ecephys import ElectricalSeries
 
-from brain2motion.data import POSITION_COLUMNS
+from brain2motion.egobrain_mini.data import POSITION_COLUMNS
 
 SCHEMA_VERSION = 2
 OUTPUT_NAME = "metadata.json"

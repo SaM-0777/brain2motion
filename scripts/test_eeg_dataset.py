@@ -12,7 +12,7 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, ".")
-import brain2motion.data as E
+import brain2motion.egobrain_mini.data as E
 
 ROOT = "data"
 HORIZON = 1.0

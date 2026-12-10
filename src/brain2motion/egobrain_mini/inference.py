@@ -11,7 +11,7 @@ from safetensors.torch import load_file
 from tqdm import tqdm
 
 from brain2motion.config import Args
-from brain2motion.data import EEG_HZ, Y_COLS
+from brain2motion.egobrain_mini.data import EEG_HZ, Y_COLS
 from brain2motion.model import Model
 
 DEFAULT_STATS = Path("target_stats.json")

@@ -5,7 +5,7 @@ import torch
 from torch.utils.data import DataLoader
 import matplotlib.pyplot as plt
 
-from brain2motion.data import load_dataset
+from brain2motion.egobrain_mini.data import load_dataset
 
 
 def analyze_electrode_positions(positions: torch.Tensor):
