@@ -8,7 +8,7 @@ from brain2motion.egobrain_mini.data import load_dataset
 from brain2motion.model import Model
 from brain2motion.egobrain_mini.trainer import Trainer
 
-DATA_ROOT = "data"
+DATA_ROOT = "data/EgoBrain-Mini"
 STATS_PATH = Path("target_stats.json")
 
 TRAIN_SPLIT = 0.8
