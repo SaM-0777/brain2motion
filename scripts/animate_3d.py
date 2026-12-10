@@ -242,8 +242,22 @@ def blender_main():
         f"{LOWER_SUB}.L"
     ].length
 
+    rest_dir = {}
+    rest_rot = {}
+    for side in SIDES:
+        for name in (
+            f"{SHOULDER_BONE}.{side}",
+            f"{UPPER_SUB}.{side}",
+            f"{LOWER_BONE}.{side}",
+            f"{LOWER_SUB}.{side}",
+        ):
+            bone = rig.data.bones[name]
+            rest_dir[name] = (bone.tail_local - bone.head_local).normalized()
+            rest_rot[name] = bone.matrix_local.to_3x3()
+
     def aim(bone, direction):
-        matrix = direction.normalized().to_track_quat("Y", "Z").to_matrix().to_4x4()
+        swing = rest_dir[bone.name].rotation_difference(direction.normalized())
+        matrix = (swing.to_matrix() @ rest_rot[bone.name]).to_4x4()
         matrix.translation = bone.matrix.translation
         bone.matrix = matrix
         bpy.context.view_layer.update()
