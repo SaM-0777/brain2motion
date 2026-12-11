@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from brain2motion.rope import apply_rope
+from brain2motion.egobrain_mini.rope import apply_rope
 
 
 class TransformerBlock(nn.Module):

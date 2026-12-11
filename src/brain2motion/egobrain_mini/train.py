@@ -3,9 +3,9 @@ from pathlib import Path
 import torch
 import tyro
 
-from brain2motion.config import Args
+from brain2motion.egobrain_mini.config import Args
 from brain2motion.egobrain_mini.data import load_dataset
-from brain2motion.model import Model
+from brain2motion.egobrain_mini.model import Model
 from brain2motion.egobrain_mini.trainer import Trainer
 
 DATA_ROOT = "data/EgoBrain-Mini"
@@ -26,12 +26,15 @@ def main(args: Args):
         test_split=TEST_SPLIT,
         seed=args.seed,
         stats_path=STATS_PATH,
+        horizon=args.temporal_horizon
     )
 
     model = Model(args)
     parameters = sum(p.numel() for p in model.parameters())
 
     assert train_dataset is not None and val_dataset is not None
+    
+    #eeg, target, _ = train_dataset[0] # 1, 32, 200 ; 1, 200, 24
 
     print(
         f"train {len(train_dataset)} windows / {len(set(train_dataset.segment_ids()))} segments  "

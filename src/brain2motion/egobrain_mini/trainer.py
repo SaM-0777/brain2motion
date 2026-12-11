@@ -21,7 +21,7 @@ try:
 except ImportError:
     wandb = None
 
-from brain2motion.config import Args
+from brain2motion.egobrain_mini.config import Args
 from brain2motion.egobrain_mini.data import Y_COLS, EEGDataset
 
 ACC_COLUMNS = [index for index, name in enumerate(Y_COLS) if "Acc" in name]

@@ -1,10 +1,10 @@
 import torch
 import torch.nn as nn
 
-from brain2motion.config import Args
-from brain2motion.rope import calculate_rope
-from brain2motion.transformer import TransformerBlock
-from brain2motion.utils import EEGEncoder, TargetEncoder, TimeEmbedding
+from brain2motion.humancoin.config import Args
+from brain2motion.humancoin.rope import calculate_rope
+from brain2motion.humancoin.transformer import TransformerBlock
+from brain2motion.humancoin.encoder import EEGEncoder, MotionEncoder, TimeEmbedding
 
 
 class Model(nn.Module):
@@ -24,25 +24,25 @@ class Model(nn.Module):
             num_heads=args.num_heads,
             hidden_dim=args.hidden_dim,
         )
-        self.target_encoder = TargetEncoder(
-            in_channels=args.target_channels,
-            dim=args.target_dim,
-            rate=args.target_rate,
-            temporal_horizon=args.target_temporal_horizon,
-            band=args.target_band,
+        self.motion_encoder = MotionEncoder(
+            in_channels=args.motion_channels,
+            dim=args.motion_dim,
+            rate=args.motion_rate,
+            temporal_horizon=args.motion_temporal_horizon,
+            band=args.motion_band,
         )
         self.time_embedding = TimeEmbedding(dim=args.dim)
 
         self.num_eeg_tokens = int(round(args.temporal_horizon * args.rate))
-        self.num_target_tokens = int(
-            round(args.target_temporal_horizon * args.target_rate)
+        self.num_motion_tokens = int(
+            round(args.motion_temporal_horizon * args.motion_rate)
         )
 
         head_dim = args.dim // args.num_heads
         eeg_pos = (torch.arange(self.num_eeg_tokens) + 0.5) * (
-            args.target_rate / args.rate
+            args.motion_rate / args.rate
         )
-        target_pos = torch.arange(self.num_target_tokens) + 0.5
+        target_pos = torch.arange(self.num_motion_tokens) + 0.5
         pos = torch.cat([eeg_pos, target_pos])
         cos, sin = calculate_rope(pos, head_dim, theta=args.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
@@ -58,15 +58,15 @@ class Model(nn.Module):
         )
         self.head = nn.Sequential(
             nn.LayerNorm(args.dim),
-            nn.Linear(args.dim, args.target_channels),
+            nn.Linear(args.dim, args.motion_channels),
         )
-        self.target_channels = args.target_channels
+        self.target_channels = args.motion_channels
         self.sampling_steps = args.sampling_steps
 
     def forward(
         self,
         eeg_signals: torch.Tensor,
-        targets: torch.Tensor,
+        motion: torch.Tensor,
         t: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,20 +78,18 @@ class Model(nn.Module):
         signals = self.eeg_encoder(eeg_signals)
 
         times = (
-            torch.rand(B, device=targets.device, dtype=targets.dtype)
-            if t is None
-            else t
+            torch.rand(B, device=motion.device, dtype=motion.dtype) if t is None else t
         )
-        noise = torch.randn_like(targets) if noise is None else noise
+        noise = torch.randn_like(motion) if noise is None else noise
 
-        times = times.to(device=targets.device, dtype=targets.dtype)
-        noise = noise.to(device=targets.device, dtype=targets.dtype)
+        times = times.to(device=motion.device, dtype=motion.dtype)
+        noise = noise.to(device=motion.device, dtype=motion.dtype)
 
         level = times.view(-1, 1, 1)
-        velocity = noise - targets
+        velocity = noise - motion
         t_emb = self.time_embedding(times)
-        noisy_targets = (1 - level) * targets + level * noise
-        motion = self.target_encoder(noisy_targets)
+        noisy_motion = (1 - level) * motion + level * noise
+        motion = self.motion_encoder(noisy_motion)
 
         for block in self.blocks:
             signals, motion = block(
@@ -121,7 +119,7 @@ class Model(nn.Module):
 
         motion = torch.randn(
             batch,
-            self.num_target_tokens,
+            self.num_motion_tokens,
             self.target_channels,
             device=eeg_signals.device,
             dtype=eeg_signals.dtype,
@@ -136,7 +134,7 @@ class Model(nn.Module):
                 dtype=eeg_signals.dtype,
             )
             cond = self.time_embedding(level)
-            tokens = self.target_encoder(motion)
+            tokens = self.motion_encoder(motion)
             for block, kv in zip(self.blocks, cache):
                 tokens = block.forward_target(tokens, kv, cond, motion_cos, motion_sin)  # type: ignore
             motion = motion - step_size * self.head(tokens)
