@@ -1,11 +1,20 @@
 import contextlib
+from dataclasses import asdict
+import itertools
+import json
 import math
+import os
 from pathlib import Path
+import random
 import time
+from collections.abc import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+from safetensors.torch import load_file, save_file
+from tqdm import tqdm
 import wandb
 
 from brain2motion.humancoin.config import Args
@@ -13,6 +22,8 @@ from brain2motion.humancoin.data import HumanCOINDataset
 
 
 class Trainer:
+    scheduler: torch.optim.lr_scheduler.LambdaLR
+
     def __init__(self, args: Args, model: nn.Module) -> None:
         self.args = args
         self.model = model
@@ -28,7 +39,7 @@ class Trainer:
         self.warmup_ratio = args.warmup_ratio
         self.min_lr_ratio = args.min_lr_ratio
         self.seed = args.seed
-        self.log_wandb = args.log_wandb is not None
+        self.log_wandb = args.log_wandb
 
         if self.device.type == "cuda" and args.dtype in ("bfloat16", "fp16"):
             self.autocast_dtype = (
@@ -88,6 +99,328 @@ class Trainer:
         noise = torch.randn(motion.shape, generator=self.generator)
         return times, noise
 
+    def _rng_state(self) -> dict:
+        numpy_state = np.random.get_state()
+        state = {
+            "generator": self.generator.get_state(),
+            "torch": torch.get_rng_state(),
+            "python": random.getstate(),
+            "numpy": (
+                numpy_state[0],
+                numpy_state[1].tolist(),
+                int(numpy_state[2]),
+                int(numpy_state[3]),
+                float(numpy_state[4]),
+            ),
+        }
+        if torch.cuda.is_available():
+            state["cuda"] = torch.cuda.get_rng_state_all()
+        return state
+
+    def _set_rng_state(self, state: dict) -> None:
+        name, keys, position, has_gauss, cached = state["numpy"]
+        self.generator.set_state(state["generator"])
+        torch.set_rng_state(state["torch"])
+        random.setstate(state["python"])
+        np.random.set_state(
+            (name, np.array(keys, dtype=np.uint32), position, has_gauss, cached)
+        )
+        if "cuda" in state and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda"])
+
+    def _statistics(
+        self, prediction: torch.Tensor, velocity: torch.Tensor, times: torch.Tensor
+    ) -> dict:
+        with torch.no_grad():
+            error = (prediction.detach().float() - velocity.detach().float()).square()
+            prediction = prediction.detach().float()
+            velocity = velocity.detach().float()
+
+            return {
+                "mse": error.mean().item(),
+                "mae": error.sqrt().mean().item(),
+                "prediction_std": prediction.std().item(),
+                "target_std": velocity.std().item(),
+                "correlation": torch.corrcoef(
+                    torch.stack([prediction.flatten(), velocity.flatten()])
+                )[0, 1].item(),
+                "t_mean": times.mean().item(),
+                "t_std": times.std().item(),
+                "per_sample": error.mean(dim=(1, 2)).cpu(),
+                "buckets": (times.clamp(0.0, 1.0 - 1e-6) * self.num_buckets)
+                .long()
+                .cpu(),
+            }
+
+    def _paths(self, name: str) -> dict[str, Path]:
+        stem = Path(name).stem
+        return {
+            "model": self.checkpoint_dir / f"{stem}.safetensors",
+            "optimizer": self.checkpoint_dir / f"{stem}.optimizer.pt",
+            "rng": self.checkpoint_dir / f"{stem}.rng.pt",
+            "scheduler": self.checkpoint_dir / f"{stem}.scheduler.pt",
+            "state": self.checkpoint_dir / f"{stem}.json",
+        }
+
+    @staticmethod
+    def _atomic(path: Path, write: Callable[[Path], object]) -> None:
+        temporary = path.with_name(f"{path.stem}.tmp{path.suffix}")
+        write(temporary)
+        os.replace(temporary, path)
+        os.chmod(path, 0o644)
+
+    def _save(
+        self,
+        name: str,
+        epoch: int,
+        step_in_epoch: int,
+        best_val: float,
+        total_steps: int,
+    ) -> None:
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        paths = self._paths(name)
+
+        weights = {
+            key: value.contiguous() for key, value in self.model.state_dict().items()
+        }
+        self._atomic(paths["model"], lambda path: save_file(weights, str(path)))
+        self._atomic(
+            paths["optimizer"],
+            lambda path: torch.save(self.optimizer.state_dict(), path),
+        )
+        self._atomic(paths["rng"], lambda path: torch.save(self._rng_state(), path))
+        self._atomic(
+            paths["scheduler"],
+            lambda path: torch.save(self.scheduler.state_dict(), path),
+        )
+
+        state = {
+            "format": "brain2motion-1",
+            "epoch": epoch,
+            "step_in_epoch": step_in_epoch,
+            "global_step": self.global_step,
+            "best_val": best_val,
+            "total_steps": total_steps,
+            "loss_ema": self.loss_ema,
+            "wandb_run_id": self.run_id,
+            "args": asdict(self.args),
+        }
+        self._atomic(
+            paths["state"],
+            lambda path: path.write_text(json.dumps(state, indent=2, default=str)),
+        )
+
+    def _load(self, total_steps: int, steps_per_epoch: int):
+        if not self.args.resume:
+            self.args.resume = "checkpoints"
+
+        resume = Path(self.args.resume)
+        if resume.is_dir():
+            resume = resume / "last.safetensors"
+        if resume.suffix != ".safetensors":
+            resume = resume.with_suffix(".safetensors")
+        if not resume.exists():
+            raise FileNotFoundError(f"no checkpoint at {resume}")
+
+        paths = self._paths(resume.name)
+        missing = [path.name for path in paths.values() if not path.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"incomplete checkpoint at {resume}, missing {', '.join(missing)}"
+            )
+
+        self.model.load_state_dict(load_file(str(paths["model"])))
+        self._set_rng_state(
+            torch.load(paths["rng"], map_location="cpu", weights_only=True)
+        )
+        scheduler_state = torch.load(
+            paths["scheduler"], map_location="cpu", weights_only=True
+        )
+        state = json.loads(paths["state"].read_text())
+
+        self.global_step = state.get("global_step", 0)
+        self.loss_ema = state.get("loss_ema")
+        self.run_id = state.get("wandb_run_id")
+        best_val = state.get("best_val", float("inf"))
+
+        saved_total = state.get("total_steps", total_steps)
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer, self._lr_lambda(total_steps)
+        )
+        self.optimizer.load_state_dict(
+            torch.load(paths["optimizer"], map_location="cpu", weights_only=True)
+        )
+        if saved_total == total_steps:
+            self.scheduler.load_state_dict(scheduler_state)
+        else:
+            print(
+                f"schedule rebuilt for {total_steps} steps, the checkpoint was built for "
+                f"{saved_total}; resuming at step {self.global_step} of the new plan"
+            )
+            self.scheduler.last_epoch = self.global_step - 1
+            schedule = self._lr_lambda(total_steps)
+            for group, base in zip(
+                self.optimizer.param_groups, self.scheduler.base_lrs
+            ):
+                group["lr"] = base * schedule(self.global_step)
+
+        start_epoch = state["epoch"]
+        start_step = state["step_in_epoch"]
+        if start_step >= steps_per_epoch:
+            start_epoch += 1
+            start_step = 0
+
+        print(
+            f"resumed {resume} at epoch {start_epoch} step {start_step} "
+            f"global step {self.global_step} best val {best_val:.4f}"
+        )
+        return start_epoch, start_step, best_val, total_steps
+
+    @torch.no_grad()
+    def evaluate(self, dataset: HumanCOINDataset) -> dict:
+        loader = self._loader(dataset, epoch=0, shuffle=False)
+
+        was_training = self.model.training
+        self.model.eval()
+
+        totals = {
+            "mse": 0.0,
+            "mae": 0.0,
+            #"mse_acc": 0.0,
+            #"mse_gyro": 0.0,
+            "prediction_std": 0.0,
+            "target_std": 0.0,
+            "correlation": 0.0,
+        }
+        seen = 0
+        bucket_loss = torch.zeros(self.num_buckets)
+        bucket_count = torch.zeros(self.num_buckets)
+
+        for signals, motion, _ in loader:
+            signals = signals.to(self.device, dtype=torch.float32)
+            motion = motion.to(self.device, dtype=torch.float32)
+            times, noise = self._sample_motion(motion)
+
+            with self._autocast():
+                prediction, velocity = self.model(
+                    eeg_signals=signals, motion=motion, t=times, noise=noise
+                )
+
+            stats = self._statistics(prediction, velocity, times)
+            batch = signals.shape[0]
+            for key in totals:
+                totals[key] += stats[key] * batch
+            bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
+            bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
+            seen += batch
+
+        if was_training:
+            self.model.train()
+
+        metrics = {f"val/{key}": value / seen for key, value in totals.items()}
+        metrics["val/loss"] = metrics.pop("val/mse")
+        for bucket in range(self.num_buckets):
+            if bucket_count[bucket] > 0:
+                metrics[f"val/loss_t_b{bucket:02d}"] = (
+                    bucket_loss[bucket] / bucket_count[bucket]
+                ).item()
+        return metrics
+
+    @torch.no_grad()
+    def sample_quality(self, val_dataset) -> dict:
+        """Score what the sampler produces on held-out windows.
+
+        The model runs in eval mode for `sample_draws` independent draws of the
+        same `sample_windows` windows, all in the scaled target space: an error of
+        1.0 is one target standard deviation, so these are comparable with the
+        loss on the same axis.
+        """
+        if self.args.sample_windows <= 0 or self.args.sample_draws <= 0:
+            return {}
+
+        generator = torch.Generator().manual_seed(self.args.seed)
+        count = min(self.args.sample_windows, len(val_dataset))
+        picked = torch.randperm(len(val_dataset), generator=generator)[:count].tolist()
+
+        signals = torch.stack([val_dataset[i][0] for i in picked])
+        targets = torch.stack([val_dataset[i][1] for i in picked])
+        signals = signals.to(self.device, dtype=torch.float32)
+        targets = targets.to(self.device, dtype=torch.float32)
+
+        was_training = self.model.training
+        self.model.eval()
+        started = time.time()
+        draws = torch.stack(
+            [
+                self.model.sample(
+                    signals, steps=self.args.sampling_steps
+                )  # pyright: ignore[reportCallIssue]
+                for _ in range(self.args.sample_draws)
+            ]
+        )
+        if was_training:
+            self.model.train()
+
+        channels = targets.shape[-1]
+        error = (draws - targets).square().mean(dim=(2, 3))  # (draws, windows)
+        best = error.min(dim=0).values.mean()
+        mean_draw = error.mean()
+
+        generated = draws.reshape(-1, channels)
+        reference = targets.reshape(-1, channels)
+        levels = torch.linspace(0.0, 1.0, 51, device=targets.device)
+        w1 = (
+            (
+                torch.quantile(generated, levels, dim=0)
+                - torch.quantile(reference, levels, dim=0)
+            )
+            .abs()
+            .mean()
+        )
+
+        spread = draws.std(dim=0, unbiased=False).mean()
+        target_std = targets.std(unbiased=False)
+
+        return {
+            "sample/best_of_k_mse": best.item(),
+            "sample/draw_mse": mean_draw.item(),
+            "sample/mode_gain": (best / mean_draw.clamp_min(1e-9)).item(),
+            "sample/dispersion": (spread / target_std.clamp_min(1e-9)).item(),
+            "sample/w1": w1.item(),
+            "sample/mean_bias": (generated.mean(dim=0) - reference.mean(dim=0))
+            .abs()
+            .mean()
+            .item(),
+            "sample/final_step_mse": (draws[0][:, -1] - targets[:, -1])
+            .square()
+            .mean()
+            .item(),
+            "sample/seconds": time.time() - started,
+        }
+
+    def _init_wandb(self) -> None:
+        if not self.log_wandb:
+            return
+
+        assert wandb is not None
+        wandb.init(
+            project=self.args.wandb_project,
+            name=self.args.wandb_run_name or None,
+            id=self.run_id,
+            resume="allow" if self.run_id else None,
+            config={
+                **asdict(self.args),
+                "parameters": sum(p.numel() for p in self.model.parameters()),
+            },
+        )
+        self.run_id = wandb.run.id if wandb.run is not None else None
+
+    def _log(self, metrics: dict) -> None:
+        if not self.log_wandb:
+            return
+        assert wandb is not None
+        wandb.log(metrics, step=self.global_step)
+
     def train(
         self,
         trian_dataset: HumanCOINDataset,
@@ -97,13 +430,37 @@ class Trainer:
         total_steps = self.epochs * steps_per_epoch
         start_epoch, start_step, best_val = 1, 0, float("inf")
 
+        if self.args.resume:
+            start_epoch, start_step, best_val, total_steps = self._load(
+                total_steps, steps_per_epoch
+            )
+        else:
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.optimizer, self._lr_lambda(total_steps)
+            )
+
+        self._init_wandb()
         self.model.train()
 
         for epoch in range(start_epoch, self.epochs + 1):
             loader = self._loader(trian_dataset, epoch=epoch, shuffle=True)
-            running, see, started = 0.0, 0, time.time()
+            skip = start_step if epoch == start_epoch else 0
 
-            for eeg, motion, _ in loader:
+            running, seen, started = 0.0, 0, time.time()
+            bucket_loss = torch.zeros(self.num_buckets)
+            bucket_count = torch.zeros(self.num_buckets)
+            bar = tqdm(
+                total=steps_per_epoch,
+                initial=skip,
+                desc=f"epoch {epoch}/{self.epochs}",
+                unit="step",
+                dynamic_ncols=True,
+                leave=False,
+            )
+
+            for step_in_epoch, (eeg, motion, _) in enumerate(
+                itertools.islice(loader, skip, None), start=skip + 1
+            ):
                 eeg = eeg.to(self.device, dtype=torch.float32)  # B, C, T
                 motion = motion.to(self.device, dtype=torch.float32)  # B, T, C
                 times, noise = self._sample_motion(motion)
@@ -112,6 +469,132 @@ class Trainer:
                     prediction, velocity = self.model(
                         eeg_signals=eeg, motion=motion, t=times, noise=noise
                     )
-                    print(prediction.shape)
+                    loss = self.criterion(prediction, velocity)
 
-                return
+                self.optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), self.grad_clip
+                )
+                self.optimizer.step()
+                self.scheduler.step()
+
+                self.global_step += 1
+                batch = eeg.shape[0]
+                running += loss.item() * batch
+                seen += batch
+
+                stats = self._statistics(prediction, velocity, times)
+                bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
+                bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
+
+                self.loss_ema = (
+                    loss.item()
+                    if self.loss_ema is None
+                    else 0.99 * self.loss_ema + 0.01 * loss.item()
+                )
+
+                bar.update(1)
+
+                if self.global_step % self.log_every == 0:
+                    elapsed = time.time() - started
+                    metrics = {
+                        "train/loss": loss.item(),
+                        "train/loss_ema": self.loss_ema,
+                        "train/lr": self.scheduler.get_last_lr()[0],
+                        "train/grad_norm": grad_norm.item(),
+                        "train/grad_clipped": float(grad_norm.item() > self.grad_clip),
+                        #"train/mse_acc": stats["mse_acc"],
+                        #"train/mse_gyro": stats["mse_gyro"],
+                        "train/prediction_std": stats["prediction_std"],
+                        "train/target_std": stats["target_std"],
+                        "train/correlation": stats["correlation"],
+                        "train/t_mean": stats["t_mean"],
+                        "train/t_std": stats["t_std"],
+                        "train/step_in_epoch": step_in_epoch,
+                        "train/epoch": epoch,
+                        "train/samples_per_sec": seen / max(1e-9, elapsed),
+                    }
+
+                    self._log(metrics)
+                    bar.set_postfix(
+                        {
+                            "loss": f"{loss.item():.4f}",
+                            "ema": f"{self.loss_ema:.4f}",
+                            "lr": f"{self.scheduler.get_last_lr()[0]:.2e}",
+                            "grad": f"{grad_norm.item():.2f}",
+                        },
+                        refresh=True,
+                    )
+
+                if self.save_every > 0 and self.global_step % self.save_every == 0:
+                    self._save(
+                        "last.safetensors", epoch, step_in_epoch, best_val, total_steps
+                    )
+
+            bar.close()
+            elapsed = time.time() - started
+            summary = {
+                "epoch/train_loss": running / seen,
+                "epoch/time_s": elapsed,
+                "epoch/index": epoch,
+            }
+            for bucket in range(self.num_buckets):
+                if bucket_count[bucket] > 0:
+                    summary[f"train/loss_t_b{bucket:02d}"] = (
+                        bucket_loss[bucket] / bucket_count[bucket]
+                    ).item()
+            print(f"epoch {epoch}  train loss {running / seen:.4f}  ({elapsed:.0f}s)")
+            print(
+                "  t-buckets low→high t: "
+                + "  ".join(
+                    f"{summary[f'train/loss_t_b{b:02d}']:.3f}"
+                    for b in range(self.num_buckets)
+                    if f"train/loss_t_b{b:02d}" in summary
+                )
+            )
+
+            if val_dataset is not None and epoch % self.val_every == 0:
+                metrics = self.evaluate(val_dataset)
+                summary.update(metrics)
+                val_loss = metrics["val/loss"]
+                val_mae = metrics["val/mae"]
+                if val_loss < best_val:
+                    best_val = val_loss
+                    self._save(
+                        "best.safetensors",
+                        epoch,
+                        steps_per_epoch,
+                        best_val,
+                        total_steps,
+                    )
+                print(
+                    f"epoch {epoch}  val loss {val_loss:.4f}  val mae {val_mae:.4f}  "
+                    f"best {best_val:.4f}"
+                )
+
+            if (
+                val_dataset is not None
+                and self.args.sample_every > 0
+                and epoch % self.args.sample_every == 0
+            ):
+                quality = self.sample_quality(val_dataset)
+                if quality:
+                    summary.update(quality)
+                    print(
+                        f"epoch {epoch}  sample best-of-{self.args.sample_draws} "
+                        f"{quality['sample/best_of_k_mse']:.4f}  dispersion "
+                        f"{quality['sample/dispersion']:.2f}  w1 "
+                        f"{quality['sample/w1']:.3f}  "
+                        f"({quality['sample/seconds']:.1f}s)"
+                    )
+
+            self._log(summary)
+            self._save(
+                "last.safetensors", epoch, steps_per_epoch, best_val, total_steps
+            )
+
+        if self.log_wandb and wandb is not None:
+            wandb.finish()
+
+        return best_val

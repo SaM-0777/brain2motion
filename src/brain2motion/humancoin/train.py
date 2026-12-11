@@ -19,7 +19,7 @@ TEST_SPLIT = 0.0
 def main(args: Args):
     torch.manual_seed(args.seed)
 
-    train_dataset, val_dataset, test_dataset = load_dataset(
+    train_dataset, val_dataset, _ = load_dataset(
         root=DATA_ROOT,
         train_split=TRAIN_SPLIT,
         val_split=VAL_SPLIT,
@@ -33,8 +33,18 @@ def main(args: Args):
 
     assert train_dataset is not None
 
+    print(
+        f"model {parameters:,} parameters  dim {args.dim}  blocks "
+        f"{args.num_transformer_blocks}  batch {args.batch_size}  epochs {args.epochs}  "
+        f"device {args.device}"
+    )
+
     trainer = Trainer(args, model)
     best_val = trainer.train(trian_dataset=train_dataset, val_dataset=val_dataset)
+
+    print(
+        f"best val mse {best_val:.4f}  checkpoints in {Path(args.checkpoint_dir).resolve()}"
+    )
 
 
 if __name__ == "__main__":

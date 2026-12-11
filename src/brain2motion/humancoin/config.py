@@ -4,14 +4,13 @@ from typing import Literal
 @dataclass
 class Args:
     seed: int = 1
-    dataset_id: str = "SamLegion888/AJILE12-ECOG-POS"
 
     # EEG encoder
     channels: int = 128
     dim: int = 256
     kernel_size: int = 7
     stride: int = 4
-    rate: float = 50.0
+    rate: float = 62.5
     temporal_horizon: float = 4.0
     num_blocks: int = 2
     num_heads: int = 8
@@ -20,7 +19,7 @@ class Args:
     # Target encoder
     motion_channels: int = 24
     motion_dim: int = 256
-    motion_rate: float = 120.0
+    motion_rate: float = 30.0
     motion_temporal_horizon: float = 4.0
     motion_band: float = 25.0
 
@@ -36,7 +35,7 @@ class Args:
     min_lr_ratio: float = 0.1
     batch_size: int = 32
     num_dataset_workers: int = 0
-    epochs: int = 10
+    epochs: int = 5
     val_every: int = 1
 
     # Diagnostics
@@ -48,11 +47,11 @@ class Args:
     # Logging
     log_every: int = 10
     log_wandb: bool = False
-    wandb_project: str = "brain2motion"
+    wandb_project: str = "brain2motion-humancoin"
     wandb_run_name: str = ""
 
     # Checkpointing
-    checkpoint_dir: str = "checkpoints"
+    checkpoint_dir: str = "checkpoints-humancoin"
     save_every: int = 0
     resume: str | None = None
 

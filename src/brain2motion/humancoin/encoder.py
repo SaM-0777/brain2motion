@@ -76,7 +76,7 @@ class EEGEncoder(nn.Module):
         dim: int = 256,
         kernel_size: int = 7,
         stride: int = 4,
-        rate: float = 50.0,
+        rate: float = 62.5,
         temporal_horizon: float = 4.0,
         num_blocks: int = 2,
         num_heads: int = 8,
@@ -132,7 +132,7 @@ class MotionEncoder(nn.Module):
         self,
         in_channels: int = 24,
         dim: int = 256,
-        rate: float = 120.0,
+        rate: float =30.0,
         temporal_horizon: float = 4.0,
         band: float = 25.0,
     ) -> None:
