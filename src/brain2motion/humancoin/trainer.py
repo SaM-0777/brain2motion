@@ -54,6 +54,8 @@ class Trainer:
         self.global_step = 0
         self.num_buckets = args.num_loss_buckets
         self.loss_ema: float | None = None
+        self.save_dtype = self._save_dtype()
+        print(f"checkpoints are written as {str(self.save_dtype).replace('torch.', '')}")
 
         self.model.to(self.device)
         self.optimizer = torch.optim.AdamW(
@@ -67,6 +69,14 @@ class Trainer:
         if self.autocast_dtype is None:
             return contextlib.nullcontext()
         return torch.autocast(device_type="cuda", dtype=self.autocast_dtype)
+
+    def _save_dtype(self) -> torch.dtype:
+        try:
+            probe = torch.ones(2, 2, dtype=torch.bfloat16, device=self.device)
+            total = float((probe @ probe).sum().item())
+        except (RuntimeError, TypeError):
+            return torch.float32
+        return torch.bfloat16 if total == 8.0 else torch.float32
 
     def _loader(
         self, dataset: HumanCOINDataset, epoch: int, shuffle: bool = True
@@ -180,9 +190,13 @@ class Trainer:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         paths = self._paths(name)
 
-        weights = {
-            key: value.contiguous() for key, value in self.model.state_dict().items()
-        }
+        weights = {}
+        parameters = {name for name, _ in self.model.named_parameters()}
+        for key, value in self.model.state_dict().items():
+            tensor = value.detach().contiguous()
+            if key in parameters and tensor.is_floating_point():
+                tensor = tensor.to(self.save_dtype).contiguous()
+            weights[key] = tensor
         self._atomic(paths["model"], lambda path: save_file(weights, str(path)))
         self._atomic(
             paths["optimizer"],
