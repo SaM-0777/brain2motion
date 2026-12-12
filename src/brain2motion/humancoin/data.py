@@ -36,6 +36,14 @@ Y_COLS = (
     + [f"right_rot_{i}" for i in range(6)]
 )
 
+REQUIRED = (
+    "master_index.parquet",
+    "observation.eeg_raw.parquet",
+    "observation.chest_pose.parquet",
+    "observation.left_wrist_pose.parquet",
+    "observation.right_wrist_pose.parquet",
+)
+
 
 def find_tasks(root):
     root = Path(root).expanduser().resolve()
@@ -55,7 +63,7 @@ def task_episodes(task_dir):
     return sorted(
         path
         for path in Path(task_dir).glob("data/chunk-*/*")
-        if (path / "master_index.parquet").is_file()
+        if all((path / name).is_file() for name in REQUIRED)
     )
 
 
