@@ -11,9 +11,9 @@ from brain2motion.humancoin.model import Model
 DATA_ROOT = "data/HumanCOIN"
 STATS_PATH = Path("humancoin_target_stats.json")
 
-TRAIN_SPLIT = 1.0
-VAL_SPLIT = 0.0
-TEST_SPLIT = 0.0
+TRAIN_SPLIT = 0.8
+VAL_SPLIT = 0.1
+TEST_SPLIT = 0.1
 
 
 def main(args: Args):
@@ -31,7 +31,7 @@ def main(args: Args):
     model = Model(args=args)
     parameters = sum(p.numel() for p in model.parameters())
 
-    assert train_dataset is not None
+    assert train_dataset is not None and val_dataset is not None
 
     print(
         f"model {parameters:,} parameters  dim {args.dim}  blocks "

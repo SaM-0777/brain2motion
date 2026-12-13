@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,10 @@ LOWER_SUB = "lowerarm02"
 ANCHOR_BONE = "spine05"
 ANCHOR_FORWARD = 0.135
 SIDES = ("L", "R")
+
+INFER_BATCH = 8
+INFER_STRIDE = 30
+INFER_DRAWS = 4
 
 
 def episode_dir(root: Path, info: dict, episode_index: int) -> Path:
@@ -99,6 +104,137 @@ def build(root: Path, info: dict, episode_index: int) -> dict:
     }
 
 
+def str_to_bool(value):
+    if isinstance(value, bool):
+        return value
+    return value.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def sixd_to_matrix(values: np.ndarray) -> np.ndarray:
+    first = values[:, 0:3]
+    second = values[:, 3:6]
+    e1 = first / np.linalg.norm(first, axis=1, keepdims=True)
+    e2 = second - (second * e1).sum(axis=1, keepdims=True) * e1
+    e2 = e2 / np.linalg.norm(e2, axis=1, keepdims=True)
+    return np.stack([e1, e2, np.cross(e1, e2)], axis=2)
+
+
+def episode_dir_for(task_dir: Path, episode_index: int) -> Path:
+    from brain2motion.humancoin.data import task_episodes
+
+    name = f"episode_{episode_index:06d}"
+    for path in task_episodes(task_dir):
+        if path.name == name:
+            return path
+    raise FileNotFoundError(f"episode {episode_index} not found under {task_dir}")
+
+
+def load_model(checkpoint: Path, device: str, steps: int | None):
+    import dataclasses
+
+    from safetensors.torch import load_file
+
+    from brain2motion.humancoin.config import Args
+    from brain2motion.humancoin.model import Model
+
+    state = json.loads(Path(checkpoint).with_suffix(".json").read_text())
+    fields = {field.name for field in dataclasses.fields(Args)}
+    saved = {key: value for key, value in state["args"].items() if key in fields}
+    saved.update(device=device, dtype="fp32", log_wandb=False)
+    if steps:
+        saved["sampling_steps"] = int(steps)
+
+    model = Model(Args(**saved))
+    model.load_state_dict(load_file(str(checkpoint)))
+    return model.to(device).eval(), saved["sampling_steps"]
+
+
+def infer_motion(
+    task_dir: Path,
+    episode_index: int,
+    checkpoint: Path,
+    stats_path: Path,
+    device: str,
+    draws: int,
+    steps: int | None,
+    seed: int,
+) -> dict:
+    import torch
+
+    from brain2motion.humancoin.data import (
+        EEG_HZ,
+        MOTION_HZ,
+        N_EEG,
+        N_MOTION,
+        STRIDE,
+        load_episode,
+        load_stats,
+    )
+
+    stats = load_stats(stats_path)
+    mean = np.asarray(stats["mean"], dtype=np.float64)
+    std = np.asarray(stats["std"], dtype=np.float64)
+
+    episode = load_episode(episode_dir_for(task_dir, episode_index))
+    eeg = episode["eeg"]
+    frames = int(episode["motion"].shape[0])
+
+    starts = list(range(0, frames - N_MOTION + 1, INFER_STRIDE))
+    if not starts or starts[-1] + N_MOTION < frames:
+        starts.append(max(0, frames - N_MOTION))
+
+    model, sampling_steps = load_model(checkpoint, device, steps)
+    torch.manual_seed(seed)
+
+    total = np.zeros((frames, len(mean)), dtype=np.float64)
+    weight = np.zeros((frames, 1), dtype=np.float64)
+
+    started = time.time()
+    for first in range(0, len(starts), INFER_BATCH):
+        block = starts[first : first + INFER_BATCH]
+        windows = []
+        for start in block:
+            offset = int(round(start * EEG_HZ / MOTION_HZ))
+            offset = max(0, min(offset, eeg.shape[1] - N_EEG))
+            windows.append(eeg[:, offset : offset + N_EEG])
+
+        batch = torch.from_numpy(np.stack(windows)).to(device)
+        with torch.no_grad():
+            summed = model.sample(batch).float().cpu().numpy()
+            for _ in range(draws - 1):
+                summed += model.sample(batch).float().cpu().numpy()
+
+        prediction = summed / draws
+        for index, start in enumerate(block):
+            total[start : start + N_MOTION] += prediction[index]
+            weight[start : start + N_MOTION] += 1.0
+
+    physical = total / weight * std + mean
+    elapsed = time.time() - started
+
+    print(
+        f"inferred      {len(starts)} windows · {draws} draws · "
+        f"{sampling_steps} steps · {elapsed:.1f}s on {device}"
+    )
+
+    pos_left = physical[:, 6:9]
+    pos_right = physical[:, 15:18]
+
+    return {
+        "R_rel": sixd_to_matrix(physical[:, 0:6]),
+        "Rh_L": sixd_to_matrix(physical[:, 9:15]),
+        "Rh_R": sixd_to_matrix(physical[:, 18:24]),
+        "dp_L": pos_left - pos_left[0],
+        "dp_R": pos_right - pos_right[0],
+        "p_rel_L": pos_left,
+        "p_rel_R": pos_right,
+        "times": np.arange(frames) / MOTION_HZ,
+        "fps": np.float64(MOTION_HZ),
+        "n_frames": np.int64(frames),
+        "episode": np.int64(episode_index),
+    }
+
+
 def report(data: dict) -> None:
     trace = np.trace(data["R_rel"], axis1=1, axis2=2)
     angle = np.degrees(np.arccos(np.clip((trace - 1.0) / 2.0, -1.0, 1.0)))
@@ -158,6 +294,31 @@ def main():
         default=OUT,
     )
     parser.add_argument("--episode", type=int, required=False, default=0)
+    parser.add_argument(
+        "--infer",
+        nargs="?",
+        const=True,
+        default=False,
+        type=str_to_bool,
+        help="Generate motion from EEG with the trained model instead of reading poses",
+    )
+    parser.add_argument("--repo", type=str, required=False, default=None)
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        required=False,
+        default="checkpoints-humancoin/last.safetensors",
+    )
+    parser.add_argument(
+        "--stats",
+        type=str,
+        required=False,
+        default="checkpoints-humancoin/humancoin_target_stats.json",
+    )
+    parser.add_argument("--draws", type=int, required=False, default=INFER_DRAWS)
+    parser.add_argument("--steps", type=int, required=False, default=None)
+    parser.add_argument("--device", type=str, required=False, default="mps")
+    parser.add_argument("--seed", type=int, required=False, default=0)
 
     args = parser.parse_args()
     dataset_path = Path(args.dataset_path).resolve()
@@ -171,10 +332,30 @@ def main():
     out_path = Path(args.out).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
-    info = json.loads((dataset_path / "meta" / "info.json").read_text())
-    data = build(dataset_path, info, args.episode)
+    if args.infer:
+        task_dir = dataset_path
+        if not (task_dir / "meta" / "info.json").is_file() and args.repo:
+            task_dir = task_dir / args.repo
+        if not (task_dir / "meta" / "info.json").is_file():
+            raise FileNotFoundError(f"No meta/info.json under {task_dir}")
 
-    npz_path = out_path / f"episode_{args.episode:06d}_motion.npz"
+        data = infer_motion(
+            task_dir,
+            args.episode,
+            Path(args.checkpoint).expanduser().resolve(),
+            Path(args.stats).expanduser().resolve(),
+            args.device,
+            max(1, args.draws),
+            args.steps,
+            args.seed,
+        )
+        tag = "infer"
+    else:
+        info = json.loads((dataset_path / "meta" / "info.json").read_text())
+        data = build(dataset_path, info, args.episode)
+        tag = "motion"
+
+    npz_path = out_path / f"episode_{args.episode:06d}_{tag}.npz"
     np.savez(npz_path, **data)
     report(data)
     print(f"saved         {npz_path}")
