@@ -40,6 +40,9 @@ class Trainer:
         self.min_lr_ratio = args.min_lr_ratio
         self.seed = args.seed
         self.log_wandb = args.log_wandb
+        self.smooth_velocity = args.smooth_velocity
+        self.smooth_acceleration = args.smooth_acceleration
+        self.smooth_cap = args.smooth_cap
 
         if self.device.type == "cuda" and args.dtype in ("bfloat16", "fp16"):
             self.autocast_dtype = (
@@ -105,9 +108,55 @@ class Trainer:
         return schedule
 
     def _sample_motion(self, motion: torch.Tensor):
-        times = torch.randn(motion.shape[0], generator=self.generator)
+        times = torch.rand(motion.shape[0], generator=self.generator)
         noise = torch.randn(motion.shape, generator=self.generator)
         return times, noise
+
+    def _smoothness(
+        self,
+        prediction: torch.Tensor,
+        motion: torch.Tensor,
+        noise: torch.Tensor,
+        times: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        level = times.to(device=motion.device, dtype=torch.float32).view(-1, 1, 1)
+        target = motion.float()
+        estimate = (
+            (1.0 - level) * target
+            + level * noise.to(device=motion.device, dtype=torch.float32)
+            - level * prediction.float()
+        )
+
+        weight = (1.0 - level).clamp(min=0.0)
+        first_difference = (estimate[:, 1:] - estimate[:, :-1]) - (
+            target[:, 1:] - target[:, :-1]
+        )
+        second_difference = (
+            estimate[:, 2:]
+            - 2.0 * estimate[:, 1:-1]
+            + estimate[:, :-2]
+            - (target[:, 2:] - 2.0 * target[:, 1:-1] + target[:, :-2])
+        )
+
+        velocity_term = (weight * first_difference.square()).mean()
+        acceleration_term = (weight * second_difference.square()).mean()
+        return velocity_term, acceleration_term
+
+    def _smooth_loss(
+        self,
+        velocity_term: torch.Tensor,
+        acceleration_term: torch.Tensor,
+        data_loss: torch.Tensor,
+    ) -> torch.Tensor:
+        smooth_loss = (
+            self.smooth_velocity * velocity_term
+            + self.smooth_acceleration * acceleration_term
+        )
+        if self.smooth_cap > 0:
+            limit = self.smooth_cap * data_loss.detach()
+            scale = torch.clamp(limit / (smooth_loss.detach() + 1e-12), max=1.0)
+            smooth_loss = scale * smooth_loss
+        return smooth_loss
 
     def _rng_state(self) -> dict:
         numpy_state = np.random.get_state()
@@ -307,6 +356,8 @@ class Trainer:
             "correlation": 0.0,
         }
         seen = 0
+        smooth_velocity_total = 0.0
+        smooth_acceleration_total = 0.0
         bucket_loss = torch.zeros(self.num_buckets)
         bucket_count = torch.zeros(self.num_buckets)
 
@@ -320,8 +371,13 @@ class Trainer:
                     eeg_signals=signals, motion=motion, t=times, noise=noise
                 )
 
+            smooth_velocity, smooth_acceleration = self._smoothness(
+                prediction, motion, noise, times
+            )
             stats = self._statistics(prediction, velocity, times)
             batch = signals.shape[0]
+            smooth_velocity_total += smooth_velocity.item() * batch
+            smooth_acceleration_total += smooth_acceleration.item() * batch
             for key in totals:
                 totals[key] += stats[key] * batch
             bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
@@ -333,6 +389,8 @@ class Trainer:
 
         metrics = {f"val/{key}": value / seen for key, value in totals.items()}
         metrics["val/loss"] = metrics.pop("val/mse")
+        metrics["val/smooth_velocity"] = smooth_velocity_total / seen
+        metrics["val/smooth_acceleration"] = smooth_acceleration_total / seen
         for bucket in range(self.num_buckets):
             if bucket_count[bucket] > 0:
                 metrics[f"val/loss_t_b{bucket:02d}"] = (
@@ -395,12 +453,22 @@ class Trainer:
         spread = draws.std(dim=0, unbiased=False).mean()
         target_std = targets.std(unbiased=False)
 
+        generated_acceleration = (
+            draws[:, :, 2:] - 2.0 * draws[:, :, 1:-1] + draws[:, :, :-2]
+        ).square().mean()
+        reference_acceleration = (
+            targets[:, 2:] - 2.0 * targets[:, 1:-1] + targets[:, :-2]
+        ).square().mean()
+
         return {
             "sample/best_of_k_mse": best.item(),
             "sample/draw_mse": mean_draw.item(),
             "sample/mode_gain": (best / mean_draw.clamp_min(1e-9)).item(),
             "sample/dispersion": (spread / target_std.clamp_min(1e-9)).item(),
             "sample/w1": w1.item(),
+            "sample/acceleration_ratio": (
+                generated_acceleration / reference_acceleration.clamp_min(1e-12)
+            ).item(),
             "sample/mean_bias": (generated.mean(dim=0) - reference.mean(dim=0))
             .abs()
             .mean()
@@ -461,6 +529,7 @@ class Trainer:
             skip = start_step if epoch == start_epoch else 0
 
             running, seen, started = 0.0, 0, time.time()
+            running_smooth_velocity, running_smooth_acceleration = 0.0, 0.0
             bucket_loss = torch.zeros(self.num_buckets)
             bucket_count = torch.zeros(self.num_buckets)
             bar = tqdm(
@@ -483,7 +552,15 @@ class Trainer:
                     prediction, velocity = self.model(
                         eeg_signals=eeg, motion=motion, t=times, noise=noise
                     )
-                    loss = self.criterion(prediction, velocity)
+                    data_loss = self.criterion(prediction, velocity)
+
+                smooth_velocity, smooth_acceleration = self._smoothness(
+                    prediction, motion, noise, times
+                )
+                smooth_loss = self._smooth_loss(
+                    smooth_velocity, smooth_acceleration, data_loss
+                )
+                loss = data_loss + smooth_loss
 
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -495,7 +572,9 @@ class Trainer:
 
                 self.global_step += 1
                 batch = eeg.shape[0]
-                running += loss.item() * batch
+                running += data_loss.item() * batch
+                running_smooth_velocity += smooth_velocity.item() * batch
+                running_smooth_acceleration += smooth_acceleration.item() * batch
                 seen += batch
 
                 stats = self._statistics(prediction, velocity, times)
@@ -503,9 +582,9 @@ class Trainer:
                 bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
 
                 self.loss_ema = (
-                    loss.item()
+                    data_loss.item()
                     if self.loss_ema is None
-                    else 0.99 * self.loss_ema + 0.01 * loss.item()
+                    else 0.99 * self.loss_ema + 0.01 * data_loss.item()
                 )
 
                 bar.update(1)
@@ -514,7 +593,13 @@ class Trainer:
                     elapsed = time.time() - started
                     metrics = {
                         "train/loss": loss.item(),
+                        "train/loss_data": data_loss.item(),
                         "train/loss_ema": self.loss_ema,
+                        "train/smooth_velocity": smooth_velocity.item(),
+                        "train/smooth_acceleration": smooth_acceleration.item(),
+                        "train/loss_smooth": smooth_loss.item(),
+                        "train/smooth_share": smooth_loss.item()
+                        / max(1e-9, loss.item()),
                         "train/lr": self.scheduler.get_last_lr()[0],
                         "train/grad_norm": grad_norm.item(),
                         "train/grad_clipped": float(grad_norm.item() > self.grad_clip),
@@ -533,7 +618,9 @@ class Trainer:
                     self._log(metrics)
                     bar.set_postfix(
                         {
-                            "loss": f"{loss.item():.4f}",
+                            "loss": f"{data_loss.item():.4f}",
+                            "smooth": f"{smooth_loss.item():.4f}",
+                            "share": f"{smooth_loss.item() / max(1e-9, loss.item()):.2f}",
                             "ema": f"{self.loss_ema:.4f}",
                             "lr": f"{self.scheduler.get_last_lr()[0]:.2e}",
                             "grad": f"{grad_norm.item():.2f}",
@@ -550,6 +637,8 @@ class Trainer:
             elapsed = time.time() - started
             summary = {
                 "epoch/train_loss": running / seen,
+                "epoch/smooth_velocity": running_smooth_velocity / seen,
+                "epoch/smooth_acceleration": running_smooth_acceleration / seen,
                 "epoch/time_s": elapsed,
                 "epoch/index": epoch,
             }
@@ -559,6 +648,10 @@ class Trainer:
                         bucket_loss[bucket] / bucket_count[bucket]
                     ).item()
             print(f"epoch {epoch}  train loss {running / seen:.4f}  ({elapsed:.0f}s)")
+            print(
+                f"  smoothness  velocity {running_smooth_velocity / seen:.5f}  "
+                f"acceleration {running_smooth_acceleration / seen:.5f}"
+            )
             print(
                 "  t-buckets low→high t: "
                 + "  ".join(
@@ -599,7 +692,8 @@ class Trainer:
                         f"epoch {epoch}  sample best-of-{self.args.sample_draws} "
                         f"{quality['sample/best_of_k_mse']:.4f}  dispersion "
                         f"{quality['sample/dispersion']:.2f}  w1 "
-                        f"{quality['sample/w1']:.3f}  "
+                        f"{quality['sample/w1']:.3f}  accel "
+                        f"x{quality['sample/acceleration_ratio']:.1f}  "
                         f"({quality['sample/seconds']:.1f}s)"
                     )
 

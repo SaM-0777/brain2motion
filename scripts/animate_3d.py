@@ -344,7 +344,7 @@ def main():
         "--checkpoint",
         type=str,
         required=False,
-        default="checkpoints-humancoin/brain2motion-humancoin-20261217-1249/best.safetensors",
+        default="checkpoints-humancoin/brain2motion-20261218-1005/best.safetensors",
     )
     parser.add_argument(
         "--stats",

@@ -21,7 +21,7 @@ class Args:
     motion_dim: int = 256
     motion_rate: float = 30.0
     motion_temporal_horizon: float = 8.0
-    motion_band: float = 25.0
+    motion_band: float = 12.0
 
     rope_theta: float = 100.0
     num_transformer_blocks: int = 16
@@ -37,6 +37,9 @@ class Args:
     num_dataset_workers: int = 0
     epochs: int = 5
     val_every: int = 1
+    smooth_velocity: float = 2.5
+    smooth_acceleration: float = 1.25
+    smooth_cap: float = 0.2
 
     # Diagnostics
     num_loss_buckets: int = 10      # epochs report the loss split by noise level
