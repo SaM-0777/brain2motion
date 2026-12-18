@@ -10,7 +10,7 @@ from torch.utils.data import Dataset
 
 EEG_HZ = 250
 MOTION_HZ = 30.0
-WINDOW_SEC = 4.0
+WINDOW_SEC = 8.0
 STRIDE_SEC = 1.0
 
 N_EEG = int(round(WINDOW_SEC * EEG_HZ))

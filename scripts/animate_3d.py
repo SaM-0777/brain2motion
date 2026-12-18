@@ -31,6 +31,9 @@ SIDES = ("L", "R")
 INFER_BATCH = 8
 INFER_STRIDE = 30
 INFER_DRAWS = 4
+SMOOTH_WINDOW = 7
+SMOOTH_ORDER = 2
+OVERLAP_FLOOR = 0.02
 
 
 def episode_dir(root: Path, info: dict, episode_index: int) -> Path:
@@ -129,6 +132,29 @@ def episode_dir_for(task_dir: Path, episode_index: int) -> Path:
     raise FileNotFoundError(f"episode {episode_index} not found under {task_dir}")
 
 
+def smooth_signal(values: np.ndarray, window: int) -> np.ndarray:
+    if window < 5 or values.shape[0] <= window:
+        return values
+
+    from scipy.signal import savgol_filter
+
+    order = min(SMOOTH_ORDER, window - 1)
+    return savgol_filter(values, window, order, axis=0)
+
+
+def smooth_rotation(values: np.ndarray, window: int) -> np.ndarray:
+    if window < 5 or values.shape[0] <= window:
+        return values
+
+    from scipy.spatial.transform import Rotation
+
+    quats = Rotation.from_matrix(values).as_quat()
+    quats = quats * np.sign((quats * quats[0]).sum(axis=1))[:, None]
+    quats = smooth_signal(quats, window)
+    quats = quats / np.linalg.norm(quats, axis=1, keepdims=True)
+    return Rotation.from_quat(quats).as_matrix()
+
+
 def load_model(checkpoint: Path, device: str, steps: int | None):
     import dataclasses
 
@@ -158,6 +184,7 @@ def infer_motion(
     draws: int,
     steps: int | None,
     seed: int,
+    smooth: int = SMOOTH_WINDOW,
 ) -> dict:
     import torch
 
@@ -188,6 +215,7 @@ def infer_motion(
 
     total = np.zeros((frames, len(mean)), dtype=np.float64)
     weight = np.zeros((frames, 1), dtype=np.float64)
+    overlap = (np.hanning(N_MOTION) + OVERLAP_FLOOR)[:, None]
 
     started = time.time()
     for first in range(0, len(starts), INFER_BATCH):
@@ -206,24 +234,33 @@ def infer_motion(
 
         prediction = summed / draws
         for index, start in enumerate(block):
-            total[start : start + N_MOTION] += prediction[index]
-            weight[start : start + N_MOTION] += 1.0
+            total[start : start + N_MOTION] += prediction[index] * overlap
+            weight[start : start + N_MOTION] += overlap
 
     physical = total / weight * std + mean
     elapsed = time.time() - started
 
+    if smooth >= 5:
+        physical[:, 6:9] = smooth_signal(physical[:, 6:9], smooth)
+        physical[:, 15:18] = smooth_signal(physical[:, 15:18], smooth)
+
+    chest = smooth_rotation(sixd_to_matrix(physical[:, 0:6]), smooth)
+    hand_left = smooth_rotation(sixd_to_matrix(physical[:, 9:15]), smooth)
+    hand_right = smooth_rotation(sixd_to_matrix(physical[:, 18:24]), smooth)
+
     print(
         f"inferred      {len(starts)} windows · {draws} draws · "
-        f"{sampling_steps} steps · {elapsed:.1f}s on {device}"
+        f"{sampling_steps} steps · {elapsed:.1f}s on {device} · "
+        f"hann overlap · savgol {smooth if smooth >= 5 else 'off'}"
     )
 
     pos_left = physical[:, 6:9]
     pos_right = physical[:, 15:18]
 
     return {
-        "R_rel": sixd_to_matrix(physical[:, 0:6]),
-        "Rh_L": sixd_to_matrix(physical[:, 9:15]),
-        "Rh_R": sixd_to_matrix(physical[:, 18:24]),
+        "R_rel": chest,
+        "Rh_L": hand_left,
+        "Rh_R": hand_right,
         "dp_L": pos_left - pos_left[0],
         "dp_R": pos_right - pos_right[0],
         "p_rel_L": pos_left,
@@ -307,7 +344,7 @@ def main():
         "--checkpoint",
         type=str,
         required=False,
-        default="checkpoints-humancoin/last.safetensors",
+        default="checkpoints-humancoin/brain2motion-humancoin-20261217-1249/best.safetensors",
     )
     parser.add_argument(
         "--stats",
@@ -319,6 +356,13 @@ def main():
     parser.add_argument("--steps", type=int, required=False, default=None)
     parser.add_argument("--device", type=str, required=False, default="mps")
     parser.add_argument("--seed", type=int, required=False, default=0)
+    parser.add_argument(
+        "--smooth",
+        type=int,
+        required=False,
+        default=SMOOTH_WINDOW,
+        help="Savitzky-Golay window in frames applied to the inferred trajectory, 0 disables",
+    )
 
     args = parser.parse_args()
     dataset_path = Path(args.dataset_path).resolve()
@@ -348,6 +392,7 @@ def main():
             max(1, args.draws),
             args.steps,
             args.seed,
+            max(0, args.smooth),
         )
         tag = "infer"
     else:

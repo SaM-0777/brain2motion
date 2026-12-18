@@ -11,7 +11,7 @@ class Args:
     kernel_size: int = 7
     stride: int = 4
     rate: float = 62.5
-    temporal_horizon: float = 4.0
+    temporal_horizon: float = 8.0
     num_blocks: int = 2
     num_heads: int = 8
     hidden_dim: int = 1024
@@ -20,7 +20,7 @@ class Args:
     motion_channels: int = 24
     motion_dim: int = 256
     motion_rate: float = 30.0
-    motion_temporal_horizon: float = 4.0
+    motion_temporal_horizon: float = 8.0
     motion_band: float = 25.0
 
     rope_theta: float = 100.0
