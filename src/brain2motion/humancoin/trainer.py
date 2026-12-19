@@ -460,6 +460,30 @@ class Trainer:
             targets[:, 2:] - 2.0 * targets[:, 1:-1] + targets[:, :-2]
         ).square().mean()
 
+        groups = (
+            ("chest", slice(0, 6)),
+            ("left_pos", slice(6, 9)),
+            ("left_rot", slice(9, 15)),
+            ("right_pos", slice(15, 18)),
+            ("right_rot", slice(18, 24)),
+        )
+        averaged = draws.mean(dim=0)
+        static = targets.mean(dim=1, keepdim=True).expand_as(targets)
+        scores = {}
+        for name, columns in groups:
+            predicted = averaged[..., columns]
+            truth = targets[..., columns]
+            variance = (truth - truth.mean()).square().mean().clamp_min(1e-12)
+            scores[f"sample/r2_{name}"] = (
+                1.0 - (predicted - truth).square().mean() / variance
+            ).item()
+            scores[f"sample/static_r2_{name}"] = (
+                1.0 - (static[..., columns] - truth).square().mean() / variance
+            ).item()
+        scores["sample/r2_mean"] = torch.tensor(
+            [scores[f"sample/r2_{name}"] for name, _ in groups]
+        ).mean().item()
+
         return {
             "sample/best_of_k_mse": best.item(),
             "sample/draw_mse": mean_draw.item(),
@@ -477,6 +501,7 @@ class Trainer:
             .square()
             .mean()
             .item(),
+            **scores,
             "sample/seconds": time.time() - started,
         }
 
@@ -696,6 +721,12 @@ class Trainer:
                         f"x{quality['sample/acceleration_ratio']:.1f}  "
                         f"({quality['sample/seconds']:.1f}s)"
                     )
+                    cells = "  ".join(
+                        f"{name} {quality['sample/r2_' + name]:+.2f} "
+                        f"(static {quality['sample/static_r2_' + name]:+.2f})"
+                        for name in ("chest", "left_pos", "left_rot", "right_pos", "right_rot")
+                    )
+                    print(f"  r2  {cells}  mean {quality['sample/r2_mean']:+.2f}")
 
             self._log(summary)
             self._save(

@@ -175,6 +175,87 @@ def load_model(checkpoint: Path, device: str, steps: int | None):
     return model.to(device).eval(), saved["sampling_steps"]
 
 
+def correlation(prediction: np.ndarray, truth: np.ndarray) -> float:
+    centred_prediction = prediction - prediction.mean(axis=0)
+    centred_truth = truth - truth.mean(axis=0)
+    scale = np.sqrt(
+        (centred_prediction**2).sum(axis=0) * (centred_truth**2).sum(axis=0)
+    )
+    valid = scale > 1e-12
+    if not valid.any():
+        return float("nan")
+    values = (centred_prediction * centred_truth).sum(axis=0)
+    return float((values[valid] / scale[valid]).mean())
+
+
+def position_error(prediction: np.ndarray, truth: np.ndarray) -> tuple:
+    error = np.linalg.norm(prediction - truth, axis=1)
+    rmse = float(np.sqrt(np.mean(error**2)))
+    return (
+        rmse,
+        float(error.min()),
+        float(error.mean()),
+        float(error.max()),
+        correlation(prediction, truth),
+    )
+
+
+def rotation_error(prediction: np.ndarray, truth: np.ndarray) -> tuple:
+    cosine = np.einsum("nij,nij->n", prediction, truth)
+    angle = np.degrees(np.arccos(np.clip((cosine - 1.0) / 2.0, -1.0, 1.0)))
+    flat_prediction = prediction.reshape(prediction.shape[0], -1)
+    flat_truth = truth.reshape(truth.shape[0], -1)
+    return (
+        float(angle.min()),
+        float(angle.mean()),
+        float(angle.max()),
+        correlation(flat_prediction, flat_truth),
+    )
+
+
+def compare(physical: np.ndarray, unsmoothed: np.ndarray, rotations: tuple, truth: np.ndarray) -> None:
+    chest, hand_left, hand_right = rotations
+    truth_chest = sixd_to_matrix(truth[:, 0:6])
+    truth_left = sixd_to_matrix(truth[:, 9:15])
+    truth_right = sixd_to_matrix(truth[:, 18:24])
+
+    print(f"ground truth  {truth.shape[0]} frames · {truth.shape[1]} channels")
+    for label, columns, predicted in (
+        ("wrist left", slice(6, 9), physical[:, 6:9]),
+        ("wrist right", slice(15, 18), physical[:, 15:18]),
+    ):
+        rmse, low, mean, high, score = position_error(predicted, truth[:, columns])
+        print(
+            f"{label:<13} rmse {rmse * 1000:6.1f} mm   error "
+            f"min {low * 1000:6.1f}  mean {mean * 1000:6.1f}  max {high * 1000:6.1f} mm   "
+            f"corr {score:5.2f}"
+        )
+    for label, predicted, reference in (
+        ("hand left", hand_left, truth_left),
+        ("hand right", hand_right, truth_right),
+        ("chest", chest, truth_chest),
+    ):
+        low, mean, high, score = rotation_error(predicted, reference)
+        print(
+            f"{label:<13} angle min {low:6.1f}  mean {mean:6.1f}  max {high:6.1f} deg   "
+            f"corr {score:5.2f}"
+        )
+
+    raw_rmse, _, _, _, raw_score = position_error(unsmoothed[:, 6:9], truth[:, 6:9])
+    raw_angle = rotation_error(sixd_to_matrix(unsmoothed[:, 9:15]), truth_left)[1]
+    final_rmse, _, _, _, final_score = position_error(physical[:, 6:9], truth[:, 6:9])
+    final_angle = rotation_error(hand_left, truth_left)[1]
+    reference_jerk = np.diff(truth[:, 6:9], n=2, axis=0).__pow__(2).mean()
+    raw_jerk = np.diff(unsmoothed[:, 6:9], n=2, axis=0).__pow__(2).mean() / reference_jerk
+    final_jerk = np.diff(physical[:, 6:9], n=2, axis=0).__pow__(2).mean() / reference_jerk
+    print(
+        f"{'smoothing':<13} wrist left rmse {raw_rmse * 1000:.1f} → {final_rmse * 1000:.1f} mm "
+        f"(corr {raw_score:.2f} → {final_score:.2f})   "
+        f"jerk {raw_jerk:.1f}x → {final_jerk:.1f}x   "
+        f"hand left {raw_angle:.1f} → {final_angle:.1f} deg"
+    )
+
+
 def infer_motion(
     task_dir: Path,
     episode_index: int,
@@ -238,6 +319,7 @@ def infer_motion(
             weight[start : start + N_MOTION] += overlap
 
     physical = total / weight * std + mean
+    unsmoothed = physical.copy()
     elapsed = time.time() - started
 
     if smooth >= 5:
@@ -253,6 +335,9 @@ def infer_motion(
         f"{sampling_steps} steps · {elapsed:.1f}s on {device} · "
         f"hann overlap · savgol {smooth if smooth >= 5 else 'off'}"
     )
+
+    truth = episode["motion"][:frames, : len(mean)].astype(np.float64)
+    compare(physical, unsmoothed, (chest, hand_left, hand_right), truth)
 
     pos_left = physical[:, 6:9]
     pos_right = physical[:, 15:18]
@@ -344,13 +429,13 @@ def main():
         "--checkpoint",
         type=str,
         required=False,
-        default="checkpoints-humancoin/brain2motion-20261218-1005/best.safetensors",
+        default="checkpoints-humancoin/checkpoints-humancoin-20261218-1423/best.safetensors",
     )
     parser.add_argument(
         "--stats",
         type=str,
         required=False,
-        default="checkpoints-humancoin/humancoin_target_stats.json",
+        default="checkpoints-humancoin/checkpoints-humancoin-20261218-1423/humancoin_target_stats.json",
     )
     parser.add_argument("--draws", type=int, required=False, default=INFER_DRAWS)
     parser.add_argument("--steps", type=int, required=False, default=None)
@@ -404,6 +489,7 @@ def main():
     np.savez(npz_path, **data)
     report(data)
     print(f"saved         {npz_path}")
+    sys.stdout.flush()
 
     launch(blend_path, npz_path)
 

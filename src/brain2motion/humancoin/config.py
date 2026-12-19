@@ -28,14 +28,14 @@ class Args:
     sampling_steps: int = 50
 
     # Training
-    learning_rate: float = 1e-4
-    weight_decay: float = 0.01
+    learning_rate: float = 2e-4
+    weight_decay: float = 0.05
     grad_clip: float = 1.0
-    warmup_ratio: float = 0.1
-    min_lr_ratio: float = 0.1
+    warmup_ratio: float = 0.01
+    min_lr_ratio: float = 0.01
     batch_size: int = 32
     num_dataset_workers: int = 0
-    epochs: int = 5
+    epochs: int = 100
     val_every: int = 1
     smooth_velocity: float = 2.5
     smooth_acceleration: float = 1.25
