@@ -43,6 +43,11 @@ class Trainer:
         self.smooth_velocity = args.smooth_velocity
         self.smooth_acceleration = args.smooth_acceleration
         self.smooth_cap = args.smooth_cap
+        self.timestep_sampling = args.timestep_sampling
+        self.timestep_mean = args.timestep_mean
+        self.timestep_std = args.timestep_std
+        self.ema_decay = args.ema_decay
+        self.select_metric = args.select_metric
 
         if self.device.type == "cuda" and args.dtype in ("bfloat16", "fp16"):
             self.autocast_dtype = (
@@ -58,7 +63,9 @@ class Trainer:
         self.num_buckets = args.num_loss_buckets
         self.loss_ema: float | None = None
         self.save_dtype = self._save_dtype()
-        print(f"checkpoints are written as {str(self.save_dtype).replace('torch.', '')}")
+        print(
+            f"checkpoints are written as {str(self.save_dtype).replace('torch.', '')}"
+        )
 
         self.model.to(self.device)
         self.optimizer = torch.optim.AdamW(
@@ -67,6 +74,58 @@ class Trainer:
             weight_decay=args.weight_decay,
         )
         self.criterion = nn.MSELoss()
+        self.select_higher_is_better = self._higher_is_better(self.select_metric)
+        self.ema: dict[str, torch.Tensor] | None = (
+            {
+                name: parameter.detach().clone().float()
+                for name, parameter in self.model.named_parameters()
+            }
+            if self.ema_decay > 0
+            else None
+        )
+
+    @staticmethod
+    def _higher_is_better(name: str) -> bool:
+        lowered = name.lower()
+        return "r2" in lowered or "corr" in lowered
+
+    def _update_ema(self) -> None:
+        if self.ema is None:
+            return
+        decay = min(
+            self.ema_decay, (1.0 + self.global_step) / (10.0 + self.global_step)
+        )
+        with torch.no_grad():
+            for name, parameter in self.model.named_parameters():
+                averaged = self.ema.get(name)
+                if averaged is not None:
+                    averaged.mul_(decay).add_(
+                        parameter.detach().float(), alpha=1.0 - decay
+                    )
+
+    @contextlib.contextmanager
+    def _ema_weights(self):
+        if self.ema is None:
+            yield
+            return
+        backup = {
+            name: parameter.detach().clone()
+            for name, parameter in self.model.named_parameters()
+            if name in self.ema
+        }
+        try:
+            with torch.no_grad():
+                for name, parameter in self.model.named_parameters():
+                    averaged = self.ema.get(name)
+                    if averaged is not None:
+                        parameter.copy_(averaged)
+            yield
+        finally:
+            with torch.no_grad():
+                for name, parameter in self.model.named_parameters():
+                    original = backup.get(name)
+                    if original is not None:
+                        parameter.copy_(original)
 
     def _autocast(self):
         if self.autocast_dtype is None:
@@ -77,7 +136,7 @@ class Trainer:
         try:
             probe = torch.ones(2, 2, dtype=torch.bfloat16, device=self.device)
             total = float((probe @ probe).sum().item())
-        except (RuntimeError, TypeError):
+        except RuntimeError, TypeError:
             return torch.float32
         return torch.bfloat16 if total == 8.0 else torch.float32
 
@@ -108,7 +167,12 @@ class Trainer:
         return schedule
 
     def _sample_motion(self, motion: torch.Tensor):
-        times = torch.rand(motion.shape[0], generator=self.generator)
+        if self.timestep_sampling == "logit_normal":
+            normal = torch.randn(motion.shape[0], generator=self.generator)
+            times = torch.sigmoid(normal * self.timestep_std + self.timestep_mean)
+            times = times.clamp(1e-5, 1.0 - 1e-5)
+        else:
+            times = torch.rand(motion.shape[0], generator=self.generator)
         noise = torch.randn(motion.shape, generator=self.generator)
         return times, noise
 
@@ -247,6 +311,21 @@ class Trainer:
                 tensor = tensor.to(self.save_dtype).contiguous()
             weights[key] = tensor
         self._atomic(paths["model"], lambda path: save_file(weights, str(path)))
+        if self.ema is not None:
+            averaged_weights = {}
+            for key, value in self.model.state_dict().items():
+                averaged = self.ema.get(key)
+                tensor = (
+                    averaged if averaged is not None else value.detach()
+                ).contiguous()
+                if key in parameters and tensor.is_floating_point():
+                    tensor = tensor.to(self.save_dtype).contiguous()
+                averaged_weights[key] = tensor
+            ema_path = self.checkpoint_dir / f"{Path(name).stem}.ema.safetensors"
+            self._atomic(
+                ema_path,
+                lambda path: save_file(averaged_weights, str(path)),
+            )
         self._atomic(
             paths["optimizer"],
             lambda path: torch.save(self.optimizer.state_dict(), path),
@@ -263,6 +342,7 @@ class Trainer:
             "step_in_epoch": step_in_epoch,
             "global_step": self.global_step,
             "best_val": best_val,
+            "select_metric": self.select_metric,
             "total_steps": total_steps,
             "loss_ema": self.loss_ema,
             "wandb_run_id": self.run_id,
@@ -293,6 +373,21 @@ class Trainer:
             )
 
         self.model.load_state_dict(load_file(str(paths["model"])))
+        if self.ema is not None:
+            ema_path = paths["model"].with_name(
+                f"{paths['model'].stem}.ema.safetensors"
+            )
+            if ema_path.exists():
+                self.ema = {
+                    key: value.to(device=self.device, dtype=torch.float32)
+                    for key, value in load_file(str(ema_path)).items()
+                    if key in self.ema
+                }
+            else:
+                self.ema = {
+                    name: parameter.detach().clone().float()
+                    for name, parameter in self.model.named_parameters()
+                }
         self._set_rng_state(
             torch.load(paths["rng"], map_location="cpu", weights_only=True)
         )
@@ -304,7 +399,10 @@ class Trainer:
         self.global_step = state.get("global_step", 0)
         self.loss_ema = state.get("loss_ema")
         self.run_id = state.get("wandb_run_id")
-        best_val = state.get("best_val", float("inf"))
+        default_best = float("-inf") if self.select_higher_is_better else float("inf")
+        best_val = state.get("best_val", default_best)
+        if state.get("select_metric") != self.select_metric:
+            best_val = default_best
 
         saved_total = state.get("total_steps", total_steps)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -349,8 +447,8 @@ class Trainer:
         totals = {
             "mse": 0.0,
             "mae": 0.0,
-            #"mse_acc": 0.0,
-            #"mse_gyro": 0.0,
+            # "mse_acc": 0.0,
+            # "mse_gyro": 0.0,
             "prediction_std": 0.0,
             "target_std": 0.0,
             "correlation": 0.0,
@@ -454,11 +552,13 @@ class Trainer:
         target_std = targets.std(unbiased=False)
 
         generated_acceleration = (
-            draws[:, :, 2:] - 2.0 * draws[:, :, 1:-1] + draws[:, :, :-2]
-        ).square().mean()
+            (draws[:, :, 2:] - 2.0 * draws[:, :, 1:-1] + draws[:, :, :-2])
+            .square()
+            .mean()
+        )
         reference_acceleration = (
-            targets[:, 2:] - 2.0 * targets[:, 1:-1] + targets[:, :-2]
-        ).square().mean()
+            (targets[:, 2:] - 2.0 * targets[:, 1:-1] + targets[:, :-2]).square().mean()
+        )
 
         groups = (
             ("chest", slice(0, 6)),
@@ -480,9 +580,11 @@ class Trainer:
             scores[f"sample/static_r2_{name}"] = (
                 1.0 - (static[..., columns] - truth).square().mean() / variance
             ).item()
-        scores["sample/r2_mean"] = torch.tensor(
-            [scores[f"sample/r2_{name}"] for name, _ in groups]
-        ).mean().item()
+        scores["sample/r2_mean"] = (
+            torch.tensor([scores[f"sample/r2_{name}"] for name, _ in groups])
+            .mean()
+            .item()
+        )
 
         return {
             "sample/best_of_k_mse": best.item(),
@@ -535,7 +637,8 @@ class Trainer:
     ):
         steps_per_epoch = math.ceil(len(trian_dataset) / self.batch_size)
         total_steps = self.epochs * steps_per_epoch
-        start_epoch, start_step, best_val = 1, 0, float("inf")
+        start_epoch, start_step = 1, 0
+        best_val = float("-inf") if self.select_higher_is_better else float("inf")
 
         if self.args.resume:
             start_epoch, start_step, best_val, total_steps = self._load(
@@ -594,8 +697,8 @@ class Trainer:
                 )
                 self.optimizer.step()
                 self.scheduler.step()
-
                 self.global_step += 1
+                self._update_ema()
                 batch = eeg.shape[0]
                 running += data_loss.item() * batch
                 running_smooth_velocity += smooth_velocity.item() * batch
@@ -628,8 +731,8 @@ class Trainer:
                         "train/lr": self.scheduler.get_last_lr()[0],
                         "train/grad_norm": grad_norm.item(),
                         "train/grad_clipped": float(grad_norm.item() > self.grad_clip),
-                        #"train/mse_acc": stats["mse_acc"],
-                        #"train/mse_gyro": stats["mse_gyro"],
+                        # "train/mse_acc": stats["mse_acc"],
+                        # "train/mse_gyro": stats["mse_gyro"],
                         "train/prediction_std": stats["prediction_std"],
                         "train/target_std": stats["target_std"],
                         "train/correlation": stats["correlation"],
@@ -687,30 +790,20 @@ class Trainer:
             )
 
             if val_dataset is not None and epoch % self.val_every == 0:
-                metrics = self.evaluate(val_dataset)
+                with self._ema_weights():
+                    metrics = self.evaluate(val_dataset)
                 summary.update(metrics)
                 val_loss = metrics["val/loss"]
                 val_mae = metrics["val/mae"]
-                if val_loss < best_val:
-                    best_val = val_loss
-                    self._save(
-                        "best.safetensors",
-                        epoch,
-                        steps_per_epoch,
-                        best_val,
-                        total_steps,
-                    )
-                print(
-                    f"epoch {epoch}  val loss {val_loss:.4f}  val mae {val_mae:.4f}  "
-                    f"best {best_val:.4f}"
-                )
+                print(f"epoch {epoch}  val loss {val_loss:.4f}  val mae {val_mae:.4f}")
 
             if (
                 val_dataset is not None
                 and self.args.sample_every > 0
                 and epoch % self.args.sample_every == 0
             ):
-                quality = self.sample_quality(val_dataset)
+                with self._ema_weights():
+                    quality = self.sample_quality(val_dataset)
                 if quality:
                     summary.update(quality)
                     print(
@@ -724,9 +817,39 @@ class Trainer:
                     cells = "  ".join(
                         f"{name} {quality['sample/r2_' + name]:+.2f} "
                         f"(static {quality['sample/static_r2_' + name]:+.2f})"
-                        for name in ("chest", "left_pos", "left_rot", "right_pos", "right_rot")
+                        for name in (
+                            "chest",
+                            "left_pos",
+                            "left_rot",
+                            "right_pos",
+                            "right_rot",
+                        )
                     )
                     print(f"  r2  {cells}  mean {quality['sample/r2_mean']:+.2f}")
+
+            if "val/loss" in summary:
+                metric_name = self.select_metric
+                candidate = summary.get(metric_name)
+                if candidate is None:
+                    metric_name = "val/loss"
+                    candidate = summary["val/loss"]
+                higher_is_better = self._higher_is_better(metric_name)
+                improved = (
+                    candidate > best_val if higher_is_better else candidate < best_val
+                )
+                if improved:
+                    best_val = candidate
+                    self._save(
+                        "best.safetensors",
+                        epoch,
+                        steps_per_epoch,
+                        best_val,
+                        total_steps,
+                    )
+                print(
+                    f"epoch {epoch}  select {metric_name} {candidate:+.4f}  "
+                    f"best {best_val:+.4f}"
+                )
 
             self._log(summary)
             self._save(

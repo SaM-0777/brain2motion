@@ -28,15 +28,19 @@ class Args:
     sampling_steps: int = 50
 
     # Training
-    learning_rate: float = 2e-4
+    learning_rate: float = 1e-4
     weight_decay: float = 0.05
     grad_clip: float = 1.0
-    warmup_ratio: float = 0.01
-    min_lr_ratio: float = 0.01
+    warmup_ratio: float = 0.03
+    min_lr_ratio: float = 0.05
     batch_size: int = 32
     num_dataset_workers: int = 0
-    epochs: int = 100
+    epochs: int = 30
     val_every: int = 1
+    timestep_sampling: Literal["uniform", "logit_normal"] = "logit_normal"
+    timestep_mean: float = 0.0
+    timestep_std: float = 1.0
+    ema_decay: float = 0.999
     smooth_velocity: float = 2.5
     smooth_acceleration: float = 1.25
     smooth_cap: float = 0.2
@@ -57,6 +61,7 @@ class Args:
     checkpoint_dir: str = "checkpoints-humancoin"
     save_every: int = 0
     resume: str | None = None
+    select_metric: str = "sample/r2_mean"
 
     device: Literal["cuda", "mps", "cpu"] = "cuda"
     dtype: Literal["bfloat16", "fp32", "fp16"] = "bfloat16"
