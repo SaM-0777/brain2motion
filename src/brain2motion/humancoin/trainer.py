@@ -136,7 +136,7 @@ class Trainer:
         try:
             probe = torch.ones(2, 2, dtype=torch.bfloat16, device=self.device)
             total = float((probe @ probe).sum().item())
-        except RuntimeError, TypeError:
+        except (RuntimeError, TypeError):
             return torch.float32
         return torch.bfloat16 if total == 8.0 else torch.float32
 
