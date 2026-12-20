@@ -136,7 +136,7 @@ class Trainer:
         try:
             probe = torch.ones(2, 2, dtype=torch.bfloat16, device=self.device)
             total = float((probe @ probe).sum().item())
-        except (RuntimeError, TypeError):
+        except RuntimeError, TypeError:
             return torch.float32
         return torch.bfloat16 if total == 8.0 else torch.float32
 
@@ -167,12 +167,13 @@ class Trainer:
         return schedule
 
     def _sample_motion(self, motion: torch.Tensor):
+        shape = motion.shape[:2]
         if self.timestep_sampling == "logit_normal":
-            normal = torch.randn(motion.shape[0], generator=self.generator)
+            normal = torch.randn(shape, generator=self.generator)
             times = torch.sigmoid(normal * self.timestep_std + self.timestep_mean)
             times = times.clamp(1e-5, 1.0 - 1e-5)
         else:
-            times = torch.rand(motion.shape[0], generator=self.generator)
+            times = torch.rand(shape, generator=self.generator)
         noise = torch.randn(motion.shape, generator=self.generator)
         return times, noise
 
@@ -183,7 +184,7 @@ class Trainer:
         noise: torch.Tensor,
         times: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        level = times.to(device=motion.device, dtype=torch.float32).view(-1, 1, 1)
+        level = times.to(device=motion.device, dtype=torch.float32).unsqueeze(-1)
         target = motion.float()
         estimate = (
             (1.0 - level) * target
@@ -202,8 +203,10 @@ class Trainer:
             - (target[:, 2:] - 2.0 * target[:, 1:-1] + target[:, :-2])
         )
 
-        velocity_term = (weight * first_difference.square()).mean()
-        acceleration_term = (weight * second_difference.square()).mean()
+        w1 = 0.5 * (weight[:, 1:] + weight[:, :-1])  # (B, T-1, 1)
+        w2 = weight[:, 1:-1]  # (B, T-2, 1)
+        velocity_term = (w1 * first_difference.square()).mean()
+        acceleration_term = (w2 * second_difference.square()).mean()
         return velocity_term, acceleration_term
 
     def _smooth_loss(
@@ -269,9 +272,10 @@ class Trainer:
                 )[0, 1].item(),
                 "t_mean": times.mean().item(),
                 "t_std": times.std().item(),
-                "per_sample": error.mean(dim=(1, 2)).cpu(),
+                "per_sample": error.mean(dim=-1).reshape(-1).cpu(),
                 "buckets": (times.clamp(0.0, 1.0 - 1e-6) * self.num_buckets)
                 .long()
+                .reshape(-1)
                 .cpu(),
             }
 
@@ -447,8 +451,6 @@ class Trainer:
         totals = {
             "mse": 0.0,
             "mae": 0.0,
-            # "mse_acc": 0.0,
-            # "mse_gyro": 0.0,
             "prediction_std": 0.0,
             "target_std": 0.0,
             "correlation": 0.0,
@@ -479,7 +481,11 @@ class Trainer:
             for key in totals:
                 totals[key] += stats[key] * batch
             bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
-            bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
+            bucket_count.index_add_(
+                0,
+                stats["buckets"],
+                torch.ones_like(stats["per_sample"]),
+            )
             seen += batch
 
         if was_training:
@@ -707,7 +713,11 @@ class Trainer:
 
                 stats = self._statistics(prediction, velocity, times)
                 bucket_loss.index_add_(0, stats["buckets"], stats["per_sample"])
-                bucket_count.index_add_(0, stats["buckets"], torch.ones(batch))
+                bucket_count.index_add_(
+                    0,
+                    stats["buckets"],
+                    torch.ones_like(stats["per_sample"]),
+                )
 
                 self.loss_ema = (
                     data_loss.item()

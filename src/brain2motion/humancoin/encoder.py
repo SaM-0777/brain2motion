@@ -132,7 +132,7 @@ class MotionEncoder(nn.Module):
         self,
         in_channels: int = 24,
         dim: int = 256,
-        rate: float =30.0,
+        rate: float = 30.0,
         temporal_horizon: float = 4.0,
         band: float = 25.0,
     ) -> None:
@@ -175,6 +175,6 @@ class TimeEmbedding(nn.Module):
         self.linear2 = nn.Linear(dim, dim)
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
-        angles = (t * 1000.0)[:, None] * self.freqs  # type: ignore
+        angles = (t * 1000.0)[..., None] * self.freqs  # B, T, D/2  # type: ignore
         features = torch.cat([angles.sin(), angles.cos()], dim=-1)
         return self.linear2(self.act(self.linear1(features)))

@@ -40,6 +40,8 @@ class TransformerBlock(nn.Module):
         return heads.transpose(1, 2).reshape(heads.shape[0], heads.shape[2], -1)
 
     def _modulation(self, cond):
+        if cond.ndim == 2:
+            cond = cond[:, None, :]
         return self.modulation(self.act(cond)).chunk(6, dim=-1)
 
     def forward(
@@ -55,9 +57,7 @@ class TransformerBlock(nn.Module):
         )
 
         signal_norm = self.norm1(signals)
-        motion_norm = (
-            self.norm1(motion) * (1 + attn_scale[:, None]) + attn_shift[:, None]
-        )
+        motion_norm = self.norm1(motion) * (1 + attn_scale) + attn_shift
 
         signal_q, signal_k, signal_v = self._project(signal_norm)
         target_q, target_k, target_v = self._project(motion_norm)
@@ -79,13 +79,13 @@ class TransformerBlock(nn.Module):
         motion_attention = attention[:, :, signal_seqlen:]
 
         signals = signals + self.proj(self._merge_attention_heads(signal_attention))
-        motion = motion + attn_gate[:, None] * self.proj(
+        motion = motion + attn_gate * self.proj(
             self._merge_attention_heads(motion_attention)
         )
 
         signals = signals + self.ff(self.norm2(signals))
-        motion_norm = self.norm2(motion) * (1 + ffn_scale[:, None]) + ffn_shift[:, None]
-        motion = motion + ffn_gate[:, None] * self.ff(motion_norm)
+        motion_norm = self.norm2(motion) * (1 + ffn_scale) + ffn_shift
+        motion = motion + ffn_gate * self.ff(motion_norm)
         return signals, motion
 
     def forward_eeg(
@@ -116,7 +116,7 @@ class TransformerBlock(nn.Module):
             self._modulation(cond)
         )
 
-        h = self.norm1(motion) * (1 + attn_scale[:, None]) + attn_shift[:, None]
+        h = self.norm1(motion) * (1 + attn_scale) + attn_shift
         q, k, v = self._project(h)
         q, k = apply_rope(q, k, rope_cos, rope_sin)
         attended = F.scaled_dot_product_attention(
@@ -124,10 +124,8 @@ class TransformerBlock(nn.Module):
             torch.cat([keys, k], dim=2),
             torch.cat([values, v], dim=2),
         )
-        motion = motion + attn_gate[:, None] * self.proj(
-            self._merge_attention_heads(attended)
-        )
+        motion = motion + attn_gate * self.proj(self._merge_attention_heads(attended))
 
-        h = self.norm2(motion) * (1 + ffn_scale[:, None]) + ffn_shift[:, None]
-        target = motion + ffn_gate[:, None] * self.ff(h)
+        h = self.norm2(motion) * (1 + ffn_scale) + ffn_shift
+        target = motion + ffn_gate * self.ff(h)
         return target
