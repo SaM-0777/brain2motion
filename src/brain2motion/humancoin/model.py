@@ -33,16 +33,24 @@ class Model(nn.Module):
         )
         self.time_embedding = TimeEmbedding(dim=args.dim)
 
-        self.num_eeg_tokens = int(round(args.temporal_horizon * args.rate))
-        self.num_motion_tokens = int(
+        self.num_context_eeg_tokens = int(round(args.context_sec * args.rate))
+        self.num_context_motion_tokens = int(round(args.context_sec * args.motion_rate))
+        self.num_target_eeg_tokens = int(round(args.temporal_horizon * args.rate))
+        self.num_target_motion_tokens = int(
             round(args.motion_temporal_horizon * args.motion_rate)
+        )
+        self.num_eeg_tokens = self.num_target_eeg_tokens + self.num_context_eeg_tokens
+        self.num_motion_tokens = (
+            self.num_target_motion_tokens + self.num_context_motion_tokens
         )
 
         head_dim = args.dim // args.num_heads
-        eeg_pos = (torch.arange(self.num_eeg_tokens) + 0.5) * (
-            args.motion_rate / args.rate
+        eeg_pos = (
+            torch.arange(self.num_eeg_tokens) - self.num_context_eeg_tokens + 0.5
+        ) * (args.motion_rate / args.rate)
+        target_pos = (
+            torch.arange(self.num_motion_tokens) - self.num_context_motion_tokens + 0.5
         )
-        target_pos = torch.arange(self.num_motion_tokens) + 0.5
         pos = torch.cat([eeg_pos, target_pos])
         cos, sin = calculate_rope(pos, head_dim, theta=args.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
@@ -107,10 +115,15 @@ class Model(nn.Module):
 
     @torch.no_grad()
     def sample(
-        self, eeg_signals: torch.Tensor, steps: int | None = None
+        self,
+        eeg_signals: torch.Tensor,
+        context: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
+        steps: int | None = None,
     ) -> torch.Tensor:
         steps = steps or self.sampling_steps
         batch = eeg_signals.shape[0]
+        held = self.num_context_motion_tokens
 
         eeg = self.eeg_encoder(eeg_signals)
         eeg_cos = self.rope_cos[: self.num_eeg_tokens]  # type: ignore[index]
@@ -130,6 +143,33 @@ class Model(nn.Module):
             device=eeg_signals.device,
             dtype=eeg_signals.dtype,
         )
+        is_context = context is None
+        if is_context:
+            context = torch.randn(
+                batch,
+                held,
+                self.target_channels,
+                device=eeg_signals.device,
+                dtype=eeg_signals.dtype,
+            )
+            context_level = torch.ones(
+                batch, held, device=eeg_signals.device, dtype=eeg_signals.dtype
+            )
+        elif context_mask is not None:
+            context_level = torch.where(
+                context_mask.to(device=eeg_signals.device),
+                torch.zeros(
+                    batch, held, device=eeg_signals.device, dtype=eeg_signals.dtype
+                ),
+                torch.ones(
+                    batch, held, device=eeg_signals.device, dtype=eeg_signals.dtype
+                ),
+            )
+        else:
+            context_level = torch.zeros(
+                batch, held, device=eeg_signals.device, dtype=eeg_signals.dtype
+            )
+        motion[:, :held] = context
 
         step_size = 1.0 / steps
         for step in range(steps):
@@ -139,10 +179,12 @@ class Model(nn.Module):
                 device=eeg_signals.device,
                 dtype=eeg_signals.dtype,
             )
+            level[:, :held] = context_level
             cond = self.time_embedding(level)
             tokens = self.motion_encoder(motion)
             for block, kv in zip(self.blocks, cache):
                 tokens = block.forward_target(tokens, kv, cond, motion_cos, motion_sin)  # type: ignore
             motion = motion - step_size * self.head(tokens)
+            motion[:, :held] = context
 
         return motion.clamp(-6.0, 6.0)

@@ -8,7 +8,12 @@ import torch
 from safetensors.torch import load_file
 
 from brain2motion.humancoin.config import Args
-from brain2motion.humancoin.data import Y_COLS, HumanCOINDataset, load_stats
+from brain2motion.humancoin.data import (
+    N_MOTION,
+    Y_COLS,
+    HumanCOINDataset,
+    load_stats,
+)
 from brain2motion.humancoin.model import Model
 
 GROUPS = {
@@ -96,12 +101,19 @@ def main():
     if not episodes:
         raise SystemExit(f"no episode of {args.repo} is in {args.stats}")
     dataset = HumanCOINDataset(
-        args.root, episodes=episodes, window=120, stride=30, stats=stats
+        args.root, episodes=episodes, window=N_MOTION, stride=30, stats=stats
     )
 
     picked = pick_windows(args.windows, len(dataset))
     eeg = torch.stack([dataset[i][0] for i in picked]).to(model_args.device)
     target = torch.stack([dataset[i][1] for i in picked])
+    context = torch.stack([dataset[i][2] for i in picked]).to(model_args.device)
+    history = torch.stack([dataset[i][3] for i in picked])
+    held = int(model.num_context_motion_tokens)
+    available = torch.arange(held)[None, :] >= (held - history[:, None])
+    context = torch.where(
+        available.to(context.device), context, torch.randn_like(context)
+    )
 
     print(
         f"checkpoint {checkpoint.name} · {len(picked)} windows from {len(set(dataset.episode_ids()))} episode(s)"
@@ -113,7 +125,7 @@ def main():
     started = time.time()
     draws = []
     for _ in range(args.draws):
-        draws.append(model.sample(eeg).float().cpu())
+        draws.append(model.sample(eeg, context=context).float().cpu()[:, held:])
     draws = torch.stack(draws)
     elapsed = time.time() - started
 
@@ -144,7 +156,7 @@ def main():
     if args.control:
         generator = torch.Generator().manual_seed(args.seed + 1)
         shuffled = eeg[torch.randperm(eeg.shape[0], generator=generator)]
-        control = model.sample(shuffled).float().cpu()
+        control = model.sample(shuffled, context=context).float().cpu()[:, held:]
         control_error = (control - target).square().mean()
         real_error = (draws[0] - target).square().mean()
         print(

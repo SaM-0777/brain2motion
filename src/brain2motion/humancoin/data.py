@@ -18,6 +18,10 @@ N_MOTION = int(round(WINDOW_SEC * MOTION_HZ))
 STRIDE = int(round(STRIDE_SEC * MOTION_HZ))
 EDGE_GUARD = STRIDE
 
+CONTEXT_SEC = 2.0
+N_CONTEXT = int(round(CONTEXT_SEC * MOTION_HZ))
+N_EEG_CONTEXT = int(round(CONTEXT_SEC * EEG_HZ))
+
 EEG_CHANNELS = 128
 AUX_CHANNELS = ("VEOG", "HEOG", "EKG", "EMG")
 BAND = (0.5, 45.0)
@@ -205,7 +209,7 @@ def build_index(root, episodes=None, window=N_MOTION, stride=STRIDE):
             frames = len(
                 pd.read_parquet(ep_dir / "master_index.parquet", columns=["timestamp"])
             )
-            for start in range(EDGE_GUARD, frames - window - EDGE_GUARD + 1, stride):
+            for start in range(0, frames - window - EDGE_GUARD + 1, stride):
                 index.append({"dir": ep_dir, "episode": name, "start": int(start)})
     if not index:
         raise ValueError(f"no usable windows under {root}")
@@ -323,15 +327,35 @@ class HumanCOINDataset(Dataset):
         start = record["start"]
 
         offset = int(round(start * EEG_HZ / MOTION_HZ))
-        eeg = data["eeg"][:, offset : offset + N_EEG]
+        signals = np.zeros(
+            (data["eeg"].shape[0], N_EEG_CONTEXT + N_EEG), dtype=np.float32
+        )
+        begin = offset - N_EEG_CONTEXT
+        if begin < 0:
+            signals[:, N_EEG_CONTEXT - offset :] = data["eeg"][:, : offset + N_EEG]
+        else:
+            signals[:, :] = data["eeg"][:, begin : offset + N_EEG]
+
         motion = data["motion"][start : start + self.window]
+        history = min(start, N_CONTEXT)
+        context = np.zeros((N_CONTEXT, motion.shape[1]), dtype=np.float32)
+        if history:
+            context[N_CONTEXT - history :] = data["motion"][
+                start - history : start
+            ]
+            if self.mean is not None:
+                context[N_CONTEXT - history :] = normalise(
+                    context[N_CONTEXT - history :], self.mean, self.std, self.clip
+                )
 
         if self.mean is not None:
             motion = normalise(motion, self.mean, self.std, self.clip)
 
         return (
-            torch.from_numpy(np.array(eeg, copy=True)),
+            torch.from_numpy(np.array(signals, copy=True)),
             torch.from_numpy(np.array(motion, copy=True)),
+            torch.from_numpy(context),
+            torch.tensor(history, dtype=torch.long),
             torch.tensor(int(data["task"][start]), dtype=torch.long),
         )
 

@@ -273,6 +273,7 @@ def infer_motion(
         EEG_HZ,
         MOTION_HZ,
         N_EEG,
+        N_EEG_CONTEXT,
         N_MOTION,
         STRIDE,
         load_episode,
@@ -288,37 +289,60 @@ def infer_motion(
     frames = int(episode["motion"].shape[0])
 
     starts = list(range(0, frames - N_MOTION + 1, INFER_STRIDE))
-    if not starts or starts[-1] + N_MOTION < frames:
+    if not starts:
+        starts = [0]
+    if starts[-1] + N_MOTION < frames:
         starts.append(max(0, frames - N_MOTION))
 
     model, sampling_steps = load_model(checkpoint, device, steps)
+    held = int(model.num_context_motion_tokens)
+    keep = min(INFER_STRIDE, N_MOTION)
     torch.manual_seed(seed)
 
     total = np.zeros((frames, len(mean)), dtype=np.float64)
     weight = np.zeros((frames, 1), dtype=np.float64)
-    overlap = (np.hanning(N_MOTION) + OVERLAP_FLOOR)[:, None]
+    produced = None
 
     started = time.time()
-    for first in range(0, len(starts), INFER_BATCH):
-        block = starts[first : first + INFER_BATCH]
-        windows = []
-        for start in block:
-            offset = int(round(start * EEG_HZ / MOTION_HZ))
-            offset = max(0, min(offset, eeg.shape[1] - N_EEG))
-            windows.append(eeg[:, offset : offset + N_EEG])
+    for index, start in enumerate(starts):
+        offset = int(round(start * EEG_HZ / MOTION_HZ))
+        offset = max(0, min(offset, eeg.shape[1] - (N_EEG_CONTEXT + N_EEG)))
+        span = np.zeros((eeg.shape[0], N_EEG_CONTEXT + N_EEG), dtype=np.float32)
+        begin = offset - N_EEG_CONTEXT
+        if begin < 0:
+            span[:, N_EEG_CONTEXT - offset :] = eeg[:, : offset + N_EEG]
+        else:
+            span[:, :] = eeg[:, begin : offset + N_EEG]
 
-        batch = torch.from_numpy(np.stack(windows)).to(device)
+        batch = torch.from_numpy(span[None]).to(device)
+        if produced is None:
+            context = None
+        else:
+            tail = produced[max(0, produced.shape[0] - held) :]
+            missing = held - tail.shape[0]
+            if missing > 0:
+                filler = np.random.randn(missing, tail.shape[1]).astype(np.float32)
+                tail = np.concatenate([filler, tail], axis=0)
+            context = torch.from_numpy(tail[None]).to(device)
+
         with torch.no_grad():
-            summed = model.sample(batch).float().cpu().numpy()
+            summed = model.sample(batch, context=context, steps=sampling_steps).float()
             for _ in range(draws - 1):
-                summed += model.sample(batch).float().cpu().numpy()
+                summed += model.sample(batch, context=context, steps=sampling_steps).float()
 
-        prediction = summed / draws
-        for index, start in enumerate(block):
-            total[start : start + N_MOTION] += prediction[index] * overlap
-            weight[start : start + N_MOTION] += overlap
+        generated = (summed / draws)[0][held:].cpu().numpy()
+        take = keep if index + 1 < len(starts) else min(N_MOTION, frames - start)
+        take = min(take, frames - start)
+        total[start : start + take] += generated[:take]
+        weight[start : start + take] += 1.0
+        produced = (
+            generated[:take]
+            if produced is None
+            else np.concatenate([produced, generated[:take]], axis=0)
+        )
 
-    physical = total / weight * std + mean
+    uncovered = int((weight == 0).sum())
+    physical = total / np.maximum(weight, 1e-9) * std + mean
     unsmoothed = physical.copy()
     elapsed = time.time() - started
 
@@ -333,7 +357,8 @@ def infer_motion(
     print(
         f"inferred      {len(starts)} windows · {draws} draws · "
         f"{sampling_steps} steps · {elapsed:.1f}s on {device} · "
-        f"hann overlap · savgol {smooth if smooth >= 5 else 'off'}"
+        f"context {N_EEG_CONTEXT / EEG_HZ:g}s held · stride {INFER_STRIDE} frames · "
+        f"uncovered {uncovered} · savgol {smooth if smooth >= 5 else 'off'}"
     )
 
     truth = episode["motion"][:frames, : len(mean)].astype(np.float64)

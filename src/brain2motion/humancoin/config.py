@@ -27,6 +27,14 @@ class Args:
     num_transformer_blocks: int = 16
     sampling_steps: int = 50
 
+    # Context
+    context_sec: float = 2.0
+    context_clean_prob: float = 0.15
+    context_full_prob: float = 0.15
+    context_small_max: float = 0.15
+    sampling_stride_sec: float = 1.0
+    sampling_keep_sec: float = 1.0
+
     # Training
     learning_rate: float = 1e-4
     weight_decay: float = 0.05
@@ -50,6 +58,9 @@ class Args:
     sample_windows: int = 64        # held-out windows the sampler is scored on
     sample_draws: int = 4           # independent sample() draws per window
     sample_every: int = 1           # epochs between sampler evaluations, 0 to disable
+    roll_episodes: int = 2          # episodes rolled end to end each evaluation
+    roll_windows: int = 8           # consecutive windows kept per rolled episode
+    roll_draws: int = 1             # draws per rolled window
 
     # Logging
     log_every: int = 10
@@ -61,7 +72,7 @@ class Args:
     checkpoint_dir: str = "checkpoints-humancoin"
     save_every: int = 0
     resume: str | None = None
-    select_metric: str = "sample/r2_mean"
+    select_metric: str = "roll/r2_mean"
 
     device: Literal["cuda", "mps", "cpu"] = "cuda"
     dtype: Literal["bfloat16", "fp32", "fp16"] = "bfloat16"
