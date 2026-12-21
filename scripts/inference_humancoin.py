@@ -9,7 +9,6 @@ from safetensors.torch import load_file
 
 from brain2motion.humancoin.config import Args
 from brain2motion.humancoin.data import (
-    N_MOTION,
     Y_COLS,
     HumanCOINDataset,
     load_stats,
@@ -101,7 +100,11 @@ def main():
     if not episodes:
         raise SystemExit(f"no episode of {args.repo} is in {args.stats}")
     dataset = HumanCOINDataset(
-        args.root, episodes=episodes, window=N_MOTION, stride=30, stats=stats
+        args.root,
+        episodes=episodes,
+        window=int(model.num_target_motion_tokens),
+        stride=30,
+        stats=stats,
     )
 
     picked = pick_windows(args.windows, len(dataset))
@@ -112,7 +115,7 @@ def main():
     held = int(model.num_context_motion_tokens)
     available = torch.arange(held)[None, :] >= (held - history[:, None])
     context = torch.where(
-        available.to(context.device), context, torch.randn_like(context)
+        available.unsqueeze(-1).to(context.device), context, torch.randn_like(context)
     )
 
     print(
@@ -125,7 +128,11 @@ def main():
     started = time.time()
     draws = []
     for _ in range(args.draws):
-        draws.append(model.sample(eeg, context=context).float().cpu()[:, held:])
+        draws.append(
+            model.sample(eeg, context=context, context_mask=available.to(eeg.device))
+            .float()
+            .cpu()[:, held:]
+        )
     draws = torch.stack(draws)
     elapsed = time.time() - started
 
@@ -156,7 +163,11 @@ def main():
     if args.control:
         generator = torch.Generator().manual_seed(args.seed + 1)
         shuffled = eeg[torch.randperm(eeg.shape[0], generator=generator)]
-        control = model.sample(shuffled, context=context).float().cpu()[:, held:]
+        control = (
+            model.sample(shuffled, context=context, context_mask=available.to(eeg.device))
+            .float()
+            .cpu()[:, held:]
+        )
         control_error = (control - target).square().mean()
         real_error = (draws[0] - target).square().mean()
         print(

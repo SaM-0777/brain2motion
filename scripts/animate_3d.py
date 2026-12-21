@@ -28,12 +28,10 @@ ANCHOR_BONE = "spine05"
 ANCHOR_FORWARD = 0.135
 SIDES = ("L", "R")
 
-INFER_BATCH = 8
 INFER_STRIDE = 30
 INFER_DRAWS = 4
 SMOOTH_WINDOW = 7
 SMOOTH_ORDER = 2
-OVERLAP_FLOOR = 0.02
 
 
 def episode_dir(root: Path, info: dict, episode_index: int) -> Path:
@@ -274,7 +272,6 @@ def infer_motion(
         MOTION_HZ,
         N_EEG,
         N_EEG_CONTEXT,
-        N_MOTION,
         STRIDE,
         load_episode,
         load_stats,
@@ -288,16 +285,17 @@ def infer_motion(
     eeg = episode["eeg"]
     frames = int(episode["motion"].shape[0])
 
-    starts = list(range(0, frames - N_MOTION + 1, INFER_STRIDE))
-    if not starts:
-        starts = [0]
-    if starts[-1] + N_MOTION < frames:
-        starts.append(max(0, frames - N_MOTION))
-
     model, sampling_steps = load_model(checkpoint, device, steps)
     held = int(model.num_context_motion_tokens)
-    keep = min(INFER_STRIDE, N_MOTION)
+    span_frames = int(model.num_target_motion_tokens)
+    keep = min(INFER_STRIDE, span_frames)
     torch.manual_seed(seed)
+
+    starts = list(range(0, frames - span_frames + 1, INFER_STRIDE))
+    if not starts:
+        starts = [0]
+    if starts[-1] + span_frames < frames:
+        starts.append(max(0, frames - span_frames))
 
     total = np.zeros((frames, len(mean)), dtype=np.float64)
     weight = np.zeros((frames, 1), dtype=np.float64)
@@ -317,21 +315,33 @@ def infer_motion(
         batch = torch.from_numpy(span[None]).to(device)
         if produced is None:
             context = None
+            context_mask = None
         else:
             tail = produced[max(0, produced.shape[0] - held) :]
             missing = held - tail.shape[0]
             if missing > 0:
                 filler = np.random.randn(missing, tail.shape[1]).astype(np.float32)
                 tail = np.concatenate([filler, tail], axis=0)
+                context_mask = torch.zeros(1, held, dtype=torch.bool, device=device)
+                context_mask[:, missing:] = True
+            else:
+                context_mask = None
             context = torch.from_numpy(tail[None]).to(device)
 
         with torch.no_grad():
-            summed = model.sample(batch, context=context, steps=sampling_steps).float()
+            summed = model.sample(
+                batch, context=context, context_mask=context_mask, steps=sampling_steps
+            ).float()
             for _ in range(draws - 1):
-                summed += model.sample(batch, context=context, steps=sampling_steps).float()
+                summed += model.sample(
+                    batch,
+                    context=context,
+                    context_mask=context_mask,
+                    steps=sampling_steps,
+                ).float()
 
         generated = (summed / draws)[0][held:].cpu().numpy()
-        take = keep if index + 1 < len(starts) else min(N_MOTION, frames - start)
+        take = keep if index + 1 < len(starts) else min(span_frames, frames - start)
         take = min(take, frames - start)
         total[start : start + take] += generated[:take]
         weight[start : start + take] += 1.0
