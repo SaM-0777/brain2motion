@@ -16,10 +16,8 @@ class Model(nn.Module):
         self.eeg_encoder = EEGEncoder(
             channels=args.channels,
             dim=args.dim,
-            kernel_size=args.kernel_size,
+            kernel_sizes=args.kernel_sizes,
             stride=args.stride,
-            rate=args.rate,
-            temporal_horizon=args.temporal_horizon,
             num_blocks=args.num_blocks,
             num_heads=args.num_heads,
             hidden_dim=args.hidden_dim,
@@ -28,8 +26,6 @@ class Model(nn.Module):
             in_channels=args.motion_channels,
             dim=args.motion_dim,
             rate=args.motion_rate,
-            temporal_horizon=args.motion_temporal_horizon,
-            band=args.motion_band,
         )
         self.time_embedding = TimeEmbedding(dim=args.dim)
 
@@ -68,7 +64,10 @@ class Model(nn.Module):
             nn.LayerNorm(args.dim),
             nn.Linear(args.dim, args.motion_channels),
         )
-        self.target_channels = args.motion_channels
+        nn.init.zeros_(self.head[1].weight)  # type: ignore
+        nn.init.zeros_(self.head[1].bias)  # type: ignore
+
+        self.motion_channels = args.motion_channels
         self.sampling_steps = args.sampling_steps
 
     def forward(
@@ -85,7 +84,9 @@ class Model(nn.Module):
 
         B, T, _ = motion.shape
 
-        signals = self.eeg_encoder(eeg_signals)
+        eeg_cos = self.rope_cos[: self.num_eeg_tokens]  # type: ignore[index]
+        eeg_sin = self.rope_sin[: self.num_eeg_tokens]  # type: ignore[index]
+        signals = self.eeg_encoder(eeg_signals, eeg_cos, eeg_sin)
 
         times = (
             torch.rand(B, T, device=motion.device, dtype=motion.dtype)
@@ -125,11 +126,12 @@ class Model(nn.Module):
         batch = eeg_signals.shape[0]
         held = self.num_context_motion_tokens
 
-        eeg = self.eeg_encoder(eeg_signals)
         eeg_cos = self.rope_cos[: self.num_eeg_tokens]  # type: ignore[index]
         eeg_sin = self.rope_sin[: self.num_eeg_tokens]  # type: ignore[index]
         motion_cos = self.rope_cos[self.num_eeg_tokens :]  # type: ignore[index]
         motion_sin = self.rope_sin[self.num_eeg_tokens :]  # type: ignore[index]
+
+        eeg = self.eeg_encoder(eeg_signals, eeg_cos, eeg_sin)
 
         cache = []
         for block in self.blocks:
@@ -139,7 +141,7 @@ class Model(nn.Module):
         motion = torch.randn(
             batch,
             self.num_motion_tokens,
-            self.target_channels,
+            self.motion_channels,
             device=eeg_signals.device,
             dtype=eeg_signals.dtype,
         )
@@ -148,7 +150,7 @@ class Model(nn.Module):
             context = torch.randn(
                 batch,
                 held,
-                self.target_channels,
+                self.motion_channels,
                 device=eeg_signals.device,
                 dtype=eeg_signals.dtype,
             )

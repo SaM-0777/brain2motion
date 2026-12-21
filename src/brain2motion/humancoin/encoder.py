@@ -4,31 +4,44 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from brain2motion.humancoin.rope import apply_rope
+
 
 class EEGConv(nn.Module):
     def __init__(
         self,
         in_channels: int,
         out_channels: int,
-        kernel_size: int,
-        stride: int,
+        stride: int = 4,
         dilation: int = 1,
+        kernel_sizes: tuple[int, ...] = (7, 19, 39),
         bias: bool = True,
         padding: int | None = None,
     ) -> None:
         super().__init__()
-        self.conv1d = nn.Conv1d(
-            in_channels=in_channels,
+        self.conv = nn.ModuleList(
+            nn.Conv1d(
+                in_channels=in_channels,
+                out_channels=in_channels,
+                kernel_size=k,
+                stride=stride,
+                padding=k // 2,
+                groups=in_channels,
+                bias=False,
+            )
+            for k in kernel_sizes
+        )
+        self.act = nn.GELU()
+        self.spatial = nn.Conv1d(
+            in_channels=in_channels * len(kernel_sizes),
             out_channels=out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            dilation=dilation,
-            bias=bias,
-            padding=padding if padding else 0,
+            kernel_size=1,
+            bias=True,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.conv1d(x)
+        out = torch.cat([c(x) for c in self.conv], dim=1)
+        out = self.spatial(self.act(out))
         return out
 
 
@@ -53,7 +66,9 @@ class EEGBlock(nn.Module):
             nn.Linear(hidden_dim, dim),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor
+    ) -> torch.Tensor:
         h = self.norm1(x)
         B, N, D = h.shape
         head_dim = D // self.num_heads
@@ -61,6 +76,8 @@ class EEGBlock(nn.Module):
         q = self.q(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
         k = self.k(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
         v = self.v(h).view(B, N, self.num_heads, head_dim).transpose(1, 2)
+
+        q, k = apply_rope(q, k, rope_cos, rope_sin)
 
         h = F.scaled_dot_product_attention(q, k, v)
         h = h.transpose(1, 2).reshape(B, N, D)
@@ -74,10 +91,8 @@ class EEGEncoder(nn.Module):
         self,
         channels: int = 128,
         dim: int = 256,
-        kernel_size: int = 7,
+        kernel_sizes: tuple[int, ...] = (7, 19, 39),
         stride: int = 4,
-        rate: float = 62.5,
-        temporal_horizon: float = 4.0,
         num_blocks: int = 2,
         num_heads: int = 8,
         hidden_dim: int = 1024,
@@ -86,43 +101,22 @@ class EEGEncoder(nn.Module):
         self.conv = EEGConv(
             in_channels=channels,
             out_channels=dim,
-            kernel_size=7,
             stride=stride,
-            padding=kernel_size // 2,
+            kernel_sizes=kernel_sizes,
         )
-
-        self.rate = rate
-        freqs = (
-            2
-            * math.pi
-            * torch.logspace(
-                math.log10(1 / temporal_horizon), math.log10(rate / 2), dim // 2
-            )
-        )
-        self.register_buffer("freqs", freqs)
-
         self.blocks = nn.ModuleList(
             EEGBlock(dim=dim, num_heads=num_heads, hidden_dim=hidden_dim)
             for _ in range(num_blocks)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv(x)
-        x = x.transpose(1, 2)
-
-        t = (
-            torch.arange(
-                x.shape[1],
-                device=x.device,
-                dtype=x.dtype,
-            )
-            / self.rate
-        )
-        angles = t[:, None] * self.freqs  # type: ignore
-        out = x + torch.cat([angles.sin(), angles.cos()], dim=-1)
+    def forward(
+        self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor
+    ) -> torch.Tensor:
+        out = self.conv(x)
+        out = out.transpose(1, 2)
 
         for block in self.blocks:
-            out = block(out)
+            out = block(out, rope_cos, rope_sin)
 
         return out
 
@@ -133,33 +127,14 @@ class MotionEncoder(nn.Module):
         in_channels: int = 24,
         dim: int = 256,
         rate: float = 30.0,
-        temporal_horizon: float = 4.0,
-        band: float = 25.0,
     ) -> None:
         super().__init__()
         self.rate = rate
         self.proj = nn.Linear(in_channels, dim)
-        freqs = (
-            2
-            * math.pi
-            * torch.logspace(
-                math.log10(1 / temporal_horizon), math.log10(band), dim // 2
-            )
-        )
-        self.register_buffer("freqs", freqs)
 
     def forward(self, y: torch.Tensor) -> torch.Tensor:
         y = self.proj(y)
-        t = (
-            torch.arange(
-                y.shape[1],
-                device=y.device,
-                dtype=y.dtype,
-            )
-            / self.rate
-        )
-        angles = t[:, None] * self.freqs  # type: ignore
-        return y + torch.cat([angles.sin(), angles.cos()], dim=-1)
+        return y
 
 
 class TimeEmbedding(nn.Module):

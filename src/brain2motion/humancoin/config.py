@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
+
 @dataclass
 class Args:
     seed: int = 1
@@ -8,7 +9,7 @@ class Args:
     # EEG encoder
     channels: int = 128
     dim: int = 256
-    kernel_size: int = 7
+    kernel_sizes: tuple[int, ...] = (7, 19, 39)
     stride: int = 4
     rate: float = 62.5
     temporal_horizon: float = 8.0
@@ -54,13 +55,13 @@ class Args:
     smooth_cap: float = 0.2
 
     # Diagnostics
-    num_loss_buckets: int = 10      # epochs report the loss split by noise level
-    sample_windows: int = 64        # held-out windows the sampler is scored on
-    sample_draws: int = 4           # independent sample() draws per window
-    sample_every: int = 1           # epochs between sampler evaluations, 0 to disable
-    roll_episodes: int = 2          # episodes rolled end to end each evaluation
-    roll_windows: int = 8           # consecutive windows kept per rolled episode
-    roll_draws: int = 1             # draws per rolled window
+    num_loss_buckets: int = 10  # epochs report the loss split by noise level
+    sample_windows: int = 64  # held-out windows the sampler is scored on
+    sample_draws: int = 4  # independent sample() draws per window
+    sample_every: int = 1  # epochs between sampler evaluations, 0 to disable
+    roll_episodes: int = 2  # episodes rolled end to end each evaluation
+    roll_windows: int = 8  # consecutive windows kept per rolled episode
+    roll_draws: int = 1  # draws per rolled window
 
     # Logging
     log_every: int = 10
@@ -72,7 +73,7 @@ class Args:
     checkpoint_dir: str = "checkpoints-humancoin"
     save_every: int = 0
     resume: str | None = None
-    select_metric: str = "roll/r2_mean"
+    select_metric: str = "sample/r2_mean"
 
     device: Literal["cuda", "mps", "cpu"] = "cuda"
     dtype: Literal["bfloat16", "fp32", "fp16"] = "bfloat16"
