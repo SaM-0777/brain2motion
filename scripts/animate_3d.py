@@ -464,13 +464,13 @@ def main():
         "--checkpoint",
         type=str,
         required=False,
-        default="checkpoints-humancoin/checkpoints-humancoin-20261220-1515/last.safetensors",
+        default="checkpoints-humancoin/checkpoints-humancoin-20261221-1021/last.safetensors",
     )
     parser.add_argument(
         "--stats",
         type=str,
         required=False,
-        default="checkpoints-humancoin/checkpoints-humancoin-20261220-1515/humancoin_target_stats.json",
+        default="checkpoints-humancoin/checkpoints-humancoin-20261221-1021/humancoin_target_stats.json",
     )
     parser.add_argument("--draws", type=int, required=False, default=INFER_DRAWS)
     parser.add_argument("--steps", type=int, required=False, default=None)
